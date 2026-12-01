@@ -14,6 +14,8 @@ split to `live_mini.py` for CodeNeedle decode on the mini. Neither Spark decodes
 The original TP1 producer remains unchanged. No measured TP2 correctness,
 performance, quality or successful hardware run is claimed by this recipe.
 
+**Profiling the inter-Spark link is a different recipe.** The [16k prefill profiling runbook](https://github.com/olivierzach/disagg-lab/blob/experiment/spark-prefill-mini-decode/experiments/mini/profile-reproduction.md) compares one Spark with TP2 on verified Socket and host-staged RoCE transports. It retains KV on the Sparks and needs no Metal/LAN handoff, mini model, or speech outage. Use the profile recipe's own saved plan and rank-specific reservations, not `spark-mini-tp2`'s. It does not register a model or change Context Guard. Follow the same owner-scoped DeepSeek drain, restore and end-to-end client acceptance rules below.
+
 ## CPU-only validation and planning
 
 From this repository, without SSH, CUDA, Metal, or service changes:
