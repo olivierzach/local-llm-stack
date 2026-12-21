@@ -1,0 +1,19 @@
+# Haru-4B full-duplex voice service.
+# Install as ~/.config/systemd/user/haru.service. Keep disabled on both Sparks.
+# Start manually on one node only during an approved GPU window.
+[Unit]
+Description=Haru-4B full-duplex speech-to-speech voice server
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=!%h/.local/state/local-llm-cluster/gpu.json
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/local-llm-cluster/haru.env
+ExecStartPre=/usr/bin/python3 -IB %h/projects/local-llm-stack/scripts/haru-lease.py reserve
+ExecStart=%h/projects/local-llm-stack/scripts/haru-server.sh serve
+ExecStopPost=/usr/bin/python3 -IB %h/projects/local-llm-stack/scripts/haru-lease.py release
+Restart=no
+
+[Install]
+WantedBy=default.target
