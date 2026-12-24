@@ -13,7 +13,9 @@ ROOT=Path(__file__).resolve().parents[1]
 
 def validate(events, fixture, value):
     calls=[e for e in events if e.get('type')=='tool_execution_start']
-    if not calls or any(e.get('toolName')!='read' or e.get('args',{}).get('path')!=str(fixture) for e in calls):
+    # OMP runs with cwd=fixture.parent; a relative read can identify exactly the same fixture.
+    if not calls or any(e.get('toolName') != 'read' or
+            e.get('args', {}).get('path') not in (str(fixture), fixture.name, './' + fixture.name) for e in calls):
         raise RuntimeError('expected only real read-tool execution on the selected fixture')
     ids={e['toolCallId'] for e in calls}
     completed=[e for e in events if e.get('type')=='tool_execution_end' and e.get('toolCallId') in ids]
