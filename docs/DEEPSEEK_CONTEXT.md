@@ -155,7 +155,13 @@ routes; it does not restart model workers. The managed gateway installs its
 complete source bundle, including `gateway.py` and `context-guard-proxy.py`, from
 one controller revision. An incompatible
 proxy dataclass fails startup before the managed health endpoint can report success.
-Extended routes also send an SSE comment every 15 seconds during streamed
+For successful TensorFold and extended-context SSE responses, the gateway
+watches the client connection and closes the corresponding upstream stream
+on disconnect, even while waiting for the first token. This starts after
+upstream response headers arrive; it does not cancel tokenization or the
+initial wait for those headers. The engine can stop at the next cancellation
+boundary, not in the middle of a GPU operation.
+These routes still send an SSE comment every 15 seconds during streamed
 responses. This keeps standard clients' socket-read timeouts from expiring
 during prefill; it adds no model tokens and does not reset the upstream timeout
 or turn a truncated stream into success. Non-streaming SDK callers must set
