@@ -1,0 +1,39 @@
+services:
+  inkling-2-mini:
+    image: vllm/vllm-openai@sha256:c2dc759f5984f69c1e2418c6af7c26eb756f5ed2a8934c768ae1253645d1449e
+    container_name: inkling-2-mini
+    gpus: all
+    privileged: true
+    ipc: host
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+    volumes:
+      - ${INKLING_MODEL_CACHE:-/home/statsparrot/projects/local-llm-stack/data/huggingface}:/models-cache:ro
+    command:
+      - /models-cache/models--thinkingmachines--Inkling-2-Mini/snapshots/ed40e7da625f594fc9c4990f5f66be24873c22d7
+      - --served-model-name
+      - local-inkling-2-mini
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8125"
+      - --tensor-parallel-size
+      - "1"
+      - --max-model-len
+      - "262144"
+      - --reasoning-parser
+      - inkling
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - inkling
+      - --speculative-config
+      - '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8125/v1/models"]
+      interval: 15s
+      timeout: 5s
+      retries: 40
+      start_period: 10m
