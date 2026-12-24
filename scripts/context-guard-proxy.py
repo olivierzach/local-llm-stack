@@ -299,6 +299,8 @@ class ProxyConfig:
     verbose: bool
     tokenizer_base_urls: dict[str, str] = field(default_factory=dict)
     tokenizer_models: dict[str, str] = field(default_factory=dict)
+    tokenizer_required_models: set[str] = field(default_factory=set)
+    model_template_defaults: dict[str, dict[str, Any]] = field(default_factory=dict)
     tokenizer_timeout_s: float = 3.0
     max_compaction_retries: int = 3
     context_cache: dict[str, int] = field(default_factory=dict)
@@ -359,6 +361,14 @@ class ContextGuardServer(ThreadingHTTPServer):
     ):
         super().__init__(server_address, handler_class)
         self.config = config
+
+
+class NativeTokenizationError(ValueError):
+    """An exact native prompt count is required; never substitute a heuristic."""
+
+    def __init__(self, message, status=503):
+        super().__init__(message)
+        self.status = status
 
 
 class IncompleteEventStream(ValueError):
@@ -527,10 +537,14 @@ class ContextGuardHandler(BaseHTTPRequestHandler):
             self.write_json(400, {"error": {"message": "Request body must be a JSON object.", "type": "bad_request"}})
             return
 
-        payload, compacted = self.prepare_payload(original_payload, headers)
-        response, payload, compacted, retry_count = self.post_with_context_retries(
-            headers, payload, compacted=compacted
-        )
+        try:
+            payload, compacted = self.prepare_payload(original_payload, headers)
+            response, payload, compacted, retry_count = self.post_with_context_retries(
+                headers, payload, compacted=compacted
+            )
+        except NativeTokenizationError as exc:
+            self.write_json(exc.status, {"error": {"type": "native_tokenization_error", "message": str(exc)}})
+            return
         if response is None:
             return
 
@@ -587,6 +601,7 @@ class ContextGuardHandler(BaseHTTPRequestHandler):
     def estimate_input_tokens(self, payload: dict[str, Any]) -> int:
         model = normalize_model_name(str(payload.get("model") or ""))
         base_url = self.config.tokenizer_base_urls.get(model)
+        required = model in self.config.tokenizer_required_models
         if base_url:
             tokenizer_payload = {
                 key: payload[key]
@@ -614,6 +629,11 @@ class ContextGuardHandler(BaseHTTPRequestHandler):
                 if key in payload
             }
             tokenizer_payload["model"] = self.config.tokenizer_models.get(model, model)
+            if required:
+                # Native chat always adds its generation suffix except when
+                # explicitly continuing the last assistant message.
+                tokenizer_payload["add_generation_prompt"] = not payload.get("continue_final_message", False)
+                tokenizer_payload["return_tokens"] = False
             cache_key = hashlib.sha256(compact_json(tokenizer_payload).encode("utf-8")).hexdigest()
             token_cache = getattr(self, "_token_count_cache", {})
             if cache_key in token_cache:
@@ -625,22 +645,37 @@ class ContextGuardHandler(BaseHTTPRequestHandler):
                         json=tokenizer_payload,
                         timeout=self.config.tokenizer_timeout_s,
                     )
-                    if response.status_code == 404:
-                        continue
-                    response.raise_for_status()
-                    body = response.json()
-                    count = body.get("count")
-                    if isinstance(count, int) and count >= 0:
-                        live_limit = body.get("max_model_len") or body.get("context_length")
-                        if isinstance(live_limit, int) and live_limit > 0:
-                            self.config.context_cache[model] = live_limit
-                        if len(token_cache) >= 16:
-                            token_cache.clear()
-                        token_cache[cache_key] = count
-                        self._token_count_cache = token_cache
-                        return count
+                    try:
+                        if response.status_code == 404:
+                            continue
+                        if required and response.status_code in (400, 413, 422):
+                            raise NativeTokenizationError(
+                                "Native tokenizer rejected this prompt; check message, tool and media inputs.",
+                                response.status_code)
+                        response.raise_for_status()
+                        body = response.json()
+                        count = body.get("count")
+                        if required and body.get("prompt_contract") != "tensorfold-native-chat-v1":
+                            raise NativeTokenizationError("Native tokenizer lacks the required chat/video parity contract.")
+                        if type(count) is int and count >= 0:
+                            live_limit = body.get("max_model_len") or body.get("context_length")
+                            if required and live_limit != self.config.context_limit_for(model):
+                                raise NativeTokenizationError("Native tokenizer context does not match the pinned route.")
+                            if type(live_limit) is int and live_limit > 0:
+                                self.config.context_cache[model] = live_limit
+                            if len(token_cache) >= 16:
+                                token_cache.clear()
+                            token_cache[cache_key] = count
+                            self._token_count_cache = token_cache
+                            return count
+                    finally:
+                        response.close()
+                except NativeTokenizationError:
+                    raise
                 except (requests.RequestException, ValueError, AttributeError):
                     break
+        if required:
+            raise NativeTokenizationError("Exact native prompt tokenization is unavailable; no request was sent to generation.")
         return estimate_payload_tokens(payload, self.config.chars_per_token)
 
     def prepare_payload(self, payload: dict[str, Any], headers: dict[str, str]) -> tuple[dict[str, Any], bool]:
@@ -670,6 +705,20 @@ class ContextGuardHandler(BaseHTTPRequestHandler):
     def apply_model_defaults(self, payload: dict[str, Any]) -> dict[str, Any]:
         prepared = dict(payload)
         model = str(prepared.get("model") or "")
+        defaults = self.config.model_template_defaults.get(model)
+        if defaults:
+            supplied = prepared.get("chat_template_kwargs")
+            if supplied is not None and not isinstance(supplied, dict):
+                raise NativeTokenizationError("chat_template_kwargs must be an object.", 400)
+            kwargs = dict(supplied or {})
+            # TensorFold's kwargs switch overrides top-level controls. Do not
+            # insert a default switch when a caller explicitly chose a mode.
+            if not any(key in kwargs for key in ('thinking', 'enable_thinking', 'reasoning_effort')) and not any(
+                    key in prepared for key in ('thinking', 'reasoning_effort')):
+                kwargs['thinking'] = defaults['thinking']
+            if 'reasoning_effort' not in kwargs and 'reasoning_effort' not in prepared:
+                kwargs['reasoning_effort'] = defaults['reasoning_effort']
+            prepared['chat_template_kwargs'] = kwargs
         if model == "local-laguna-s-2.1" and "chat_template_kwargs" not in prepared:
             prepared["chat_template_kwargs"] = {"enable_thinking": False}
         return prepared

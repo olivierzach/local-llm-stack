@@ -14,7 +14,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from spark_cluster.cli import save_json
-from spark_cluster.config import read, validate_saved_plan
+from spark_cluster.config import deepseek_concurrency, is_deepseek, read, validate_saved_plan
 
 
 def main():
@@ -30,7 +30,7 @@ def main():
                262144 if args.profile in ('qwen-256k', 'glm53-256k') else 65536)
     if plan['recipe']['context_tokens'] < minimum or plan['recipe']['max_output_tokens'] < 4096:
         parser.error('recipe context/output limits are too small for this acceptance profile')
-    if args.profile.startswith('deepseek-') and not plan['recipe'].get('deepseek_v4'):
+    if args.profile.startswith('deepseek-') and not is_deepseek(plan['recipe']):
         parser.error('the DeepSeek profile requires a DeepSeek V4 recipe')
     if args.profile.startswith('glm53-') and not plan['recipe'].get('glm53'):
         parser.error('the GLM53 profile requires a GLM53 recipe')
@@ -45,6 +45,11 @@ def main():
          '256' if args.profile == 'glm53-256k' else '1024'], 2700),
         ('decode-4096', 'profile-spark-decode.py', ['--max-tokens', '4096'], 2100),
     ]
+    levels = deepseek_concurrency(plan['recipe'])
+    if args.profile == 'deepseek-context' and levels:
+        checks.append(('concurrency', 'profile-spark-serving.py',
+                       ['--prompt-tokens', '1024', '8192', '--concurrency', *map(str, levels),
+                        '--requests', '4', '--max-tokens', '256'], 3600))
     if args.profile.startswith('glm53-'):
         checks = [
             ('features', 'probe-glm53-features.py', [], 3600),

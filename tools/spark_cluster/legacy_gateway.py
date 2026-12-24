@@ -103,6 +103,10 @@ def serve(registry_path, host, port, key, config):
     if not isinstance(key, str) or len(key) < 24:
         raise ValueError('registry overrides require the existing LiteLLM master key (at least 24 characters)')
     gateway.validate_registry(gateway.read(registry_path))
+    required = {'tokenizer_models', 'tokenizer_base_urls', 'model_timeouts',
+                'tokenizer_required_models', 'model_template_defaults'}
+    if not required <= set(config.__dataclass_fields__):
+        raise ValueError('Registry overrides require a matching context-guard-proxy.py dependency')
     server = guard.ContextGuardServer((host, port), LegacyGatewayHandler, config)
     server.registry_path = Path(registry_path)
     server.api_key = key

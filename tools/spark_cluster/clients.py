@@ -23,11 +23,12 @@ def glm53_omp_override(contract):
                 'extraBody': {'chat_template_kwargs': {'enable_thinking': True, 'reasoning_effort': 'high'}}}},
     }
 
-DEEPSEEK_FLASH_ALIASES = ('local-deepseek-v4-flash', 'local-deepseek-v4-flash-mia')
+DEEPSEEK_FLASH_ALIASES = ('local-deepseek-v4-flash', 'local-deepseek-v4-flash-mia',
+                          'local-deepseek-v4-1-flash-1214-mia')
 
 
 def deepseek_omp_override(contract):
-    """Same tested thinking toggle for either DeepSeek flash alias."""
+    """Thinking toggle with the native 1214 reasoning and media contract."""
     compat = {
         'supportsStore': False, 'supportsDeveloperRole': False, 'supportsReasoningEffort': False,
         'disableReasoningOnToolChoice': False, 'reasoningContentField': 'reasoning',
@@ -36,11 +37,15 @@ def deepseek_omp_override(contract):
         'whenThinking': {'requiresReasoningContentForToolCalls': True,
             'extraBody': {'chat_template_kwargs': {'thinking': True, 'reasoning_effort': 'high'}}},
     }
+    if contract.get('backend', contract.get('kind')) == 'tensorfold':
+        compat['reasoningContentField'] = 'reasoning_content'
+        compat['extraBody']['chat_template_kwargs']['reasoning_effort'] = 'high'
     if contract.get('request_timeout_s'):
         compat['streamIdleTimeoutMs'] = contract['request_timeout_s'] * 1000
     return {
         'contextWindow': contract['context_tokens'], 'maxTokens': contract['max_output_tokens'],
-        'input': ['text'], 'supportsTools': True, 'reasoning': True,
+        'input': ['text', 'image'] if contract.get('capabilities', {}).get('vision') else ['text'],
+        'supportsTools': True, 'reasoning': True,
         'thinking': {'mode': 'effort', 'efforts': ['high'], 'defaultLevel': 'high', 'requiresEffort': False},
         'compat': compat,
     }

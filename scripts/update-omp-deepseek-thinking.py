@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from spark_cluster.config import read, validate_saved_plan
 from spark_cluster.gateway_node import write
+from spark_cluster.clients import deepseek_omp_override
 
 SETTINGS = {
     'reasoning': True,
@@ -40,17 +41,25 @@ def merge(target, changes):
             target[key] = copy.deepcopy(value)
 
 
-def update(text, provider, model):
+def update(text, provider, model, contract=None):
     wanted = copy.deepcopy(yaml.safe_load(text))
-    target = wanted['providers'][provider]['modelOverrides'][model]
-    merge(target, SETTINGS)
+    overrides = wanted['providers'][provider]['modelOverrides']
+    native = contract and contract.get('kind') == 'tensorfold'
+    if native:
+        # A new alias may be previewed without repointing the older Mia alias.
+        target = overrides.setdefault(model, {})
+        target.update(deepseek_omp_override(contract))
+    else:
+        target = overrides[model]
+        merge(target, SETTINGS)
     node = yaml.compose(text)
-    for key in ('providers', provider, 'modelOverrides', model):
+    keys = ('providers', provider, 'modelOverrides') + (() if native else (model,))
+    for key in keys:
         matches = [value for field, value in node.value if field.value == key]
         if len(matches) != 1: raise ValueError('expected exactly one existing OMP model override')
         node = matches[0]
     suffix = '' if node.flow_style else '\n' + ' ' * node.end_mark.column
-    changed = text[:node.start_mark.index] + json.dumps(target) + suffix + text[node.end_mark.index:]
+    changed = text[:node.start_mark.index] + json.dumps(overrides if native else target) + suffix + text[node.end_mark.index:]
     if yaml.safe_load(changed) != wanted:
         raise ValueError('update would change unrelated OMP configuration')
     return changed
@@ -65,23 +74,27 @@ def main():
     p.add_argument('--apply', action='store_true')
     args = p.parse_args()
     plan = read(args.saved_plan); validate_saved_plan(plan)
-    if not plan['recipe'].get('deepseek_v4') or plan['recipe']['kind'] != 'vllm':
-        raise ValueError('this mapping requires the DeepSeek V4 vLLM recipe')
+    recipe = plan['recipe']
+    if not (recipe.get('deepseek_v4') and recipe['kind'] == 'vllm' or
+            recipe['kind'] == 'tensorfold' and recipe['alias'] == 'local-deepseek-v4-1-flash-1214-mia'):
+        raise ValueError('this mapping requires a DeepSeek V4 vLLM or native Mia 1214 recipe')
     path = args.models_file.expanduser()
     previous = path.read_text()
     model = plan['recipe']['alias']
-    changed = update(previous, args.provider, model)
+    contract = {**recipe, 'request_timeout_s': 3600} if recipe['kind'] == 'tensorfold' else recipe
+    changed = update(previous, args.provider, model, contract)
     report = {'provider': args.provider, 'model': model, 'applied': False,
               'deployment_digest': plan['digest'], 'supported_thinking': ['off', 'high'],
-              'scope': 'OMP model metadata and conditional thinking request fields only; output/context limits and other clients unchanged.'}
+              'scope': 'Selected OMP model contract and thinking fields only; provider, defaults and other models unchanged.'}
+    args.output.mkdir(parents=True, exist_ok=False, mode=0o700)
+    write(args.output / 'models.yml.preview', changed)
     if args.apply:
-        args.output.mkdir(parents=True, exist_ok=False, mode=0o700)
         write(args.output / 'models.yml.before', previous)
         if path.read_text() != previous: raise RuntimeError('OMP configuration changed during preflight')
         write(path, changed, path.stat().st_mode & 0o777)
         report.update(applied=True, unrelated_configuration_preserved=True,
                       configuration_sha256=hashlib.sha256(changed.encode()).hexdigest())
-        write(args.output / 'update.json', json.dumps(report, indent=2) + '\n')
+    write(args.output / 'update.json', json.dumps(report, indent=2) + '\n')
     print(json.dumps(report))
 
 

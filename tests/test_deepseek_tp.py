@@ -227,6 +227,7 @@ def test_mia_uses_the_normal_make_and_controller_interface(tmp_path, coordinator
         worker = compose['services']['worker']
         argv = worker['command']
         assert argv[argv.index('--moe-backend') + 1] == 'flashinfer_b12x'
+        assert argv[argv.index('--max-num-seqs') + 1] == '2'
         assert argv[argv.index('--linear-backend') + 1] == 'auto'
         assert argv[argv.index('--attention-backend') + 1] == 'FLASHINFER_MLA_SPARSE_DSV4'
         assert json.loads(argv[argv.index('--speculative-config') + 1])['attention_backend'] == 'FLASHINFER_MLA_SPARSE_DSV4'

@@ -18,7 +18,7 @@ def test_qwen_tokenizer_receives_multimodal_settings(monkeypatch):
 
     def post(url, **kwargs):
         seen.append(kwargs["json"])
-        return SimpleNamespace(status_code=200, raise_for_status=lambda: None,
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None, close=lambda: None,
                                json=lambda: {"count": 123, "max_model_len": 262144})
 
     monkeypatch.setattr(module.requests, "post", post)

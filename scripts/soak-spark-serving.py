@@ -68,7 +68,9 @@ def main():
                     previous = record['text']
         after = counters()
         result['speculative_counter_deltas'] = {k: after[k] - before.get(k, 0) for k in after}
-        if plan['recipe'].get('speculative_config') and result['speculative_counter_deltas'].get('vllm:spec_decode_num_accepted_tokens_total', 0) <= 0:
+        counter = plan['recipe']['kind'] + ':spec_decode_num_accepted_tokens_total'
+        if ((plan['recipe'].get('speculative_config') or plan['recipe']['kind'] == 'tensorfold')
+                and result['speculative_counter_deltas'].get(counter, 0) <= 0):
             raise RuntimeError('no native speculative acceptance observed')
         result['complete'] = True
     except BaseException as exc:

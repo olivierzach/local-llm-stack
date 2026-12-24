@@ -337,6 +337,9 @@ def test_context_guard_prefers_native_tokenizer(monkeypatch: pytest.MonkeyPatch)
         def json(self) -> dict[str, int]:
             return {"count": self.count, "max_model_len": 65536}
 
+        def close(self) -> None:
+            pass
+
     calls = []
 
     def fake_post(url: str, **kwargs):

@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "source": {
+    "repository": "https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks.git",
+    "revision": "f8a363081c04248f061b7432c17afa0036156c00"
+  },
+  "tensorfold": {
+    "repository": "https://github.com/ashhart/TensorFold.git",
+    "revision": "83b5b7f186570f74066f31454b43f499d54a8628"
+  },
+  "base": {
+    "tag": "nvcr.io/nvidia/pytorch:26.07-py3",
+    "registry": "nvcr.io/nvidia/pytorch@sha256:7531d90bcbe0e43e1f7363029c7e145ce90eebeb494a7b4695fdba0329d7c3c3",
+    "platform": "linux/arm64"
+  },
+  "overlay": {
+    "path": "cluster/runtime-overlays/mia-1214/0120-tokenize-parity.patch",
+    "sha256": "897e43e074e25e56679a6554729275aee814a758b208dffce7586179f9ce7936"
+  },
+  "images": [
+    {
+      "tag": "local/mia-1214:f8a363081c04-897e43e074e2",
+      "id_file": "image.id"
+    }
+  ]
+}
