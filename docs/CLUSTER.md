@@ -281,6 +281,55 @@ missing token usage and reasoning output rather than reporting misleading text
 decode rates. Compare identical recipes/prompts before changing runtime settings;
 these synthetic requests do not measure answer quality.
 
+### Preview a concurrent session experiment offline
+
+Use the `experiment` subcommand. Without `--execute` it prints only the schedule:
+no endpoint discovery, key reads, tokenizer calls, monitoring, or inference.
+The original single-turn command above still sends requests immediately.
+
+```bash
+.venv/bin/python scripts/benchmark-spark-inference.py experiment \
+  --workload chat --concurrency 1 2 4 --rounds 3
+```
+
+One worker owns a job until it finishes, then immediately takes another.
+`--jobs` fixes the total per level, **not** per worker. Each level first warms
+one job per worker outside the timer. Rounds rotate level order and use fresh
+prefixes. Each turn uses temperature zero and `--max-tokens 128` by default.
+
+| `--workload` | Default jobs | Work per job |
+| --- | ---: | --- |
+| `independent` | 48 | One fresh synthetic request; use reported input counts, not an assumed length. |
+| `chat` | 12 | Four turns using real prior replies. Score exact recall of the session's asset tag. |
+| `context` | 4 | One tokenizer-sized input. Set `--prompt-tokens` to e.g. 4096, 16384 or 65536 in separate runs. |
+| `mixed` | 12 | Cycle long trace analysis, short question, code generation and chat. Compare per-kind latency against concurrency 1. |
+| `tasks` | 8 | Independent Python output-prediction tasks, scored as JSON. |
+| `synthesis` | 4 | Same tasks, then one parent request combining the actual child replies in order. Compare against `tasks --jobs 4`. |
+
+After securing GPU admission, add `--execute --model "$MODEL" --base-url "$GATEWAY_V1"
+--key-file "$KEY_FILE" --output data/cluster/my-new-run` to the preview command.
+Use a new directory per run. For gateways that report `X-Spark-Deployment`, add
+`--expected-deployment "$DIGEST"` to reject missing or unexpected selections.
+Context execution also requires `--tokenizer-url` pointing to the matching
+backend's `/tokenize` endpoint. Sizing is outside the timer; mismatched generation
+usage fails the run. Verify context and output limits before running. The client
+does not reserve GPUs, change the engine sequence limit or restart anything.
+
+`summary.json` separates warmups and measured levels. Use `complete: true` runs
+only. Aggregate output tokens/s uses level wall time, including queueing and
+the final drain. First-text latency includes queueing and prefill; chunk gaps
+are not token gaps. Check correctness counts separately from transport success.
+Small-sample p95 is exploratory. `turns.jsonl` retains per-attempt timestamps,
+usage and failures without prompts, replies or keys. On stream failure, workers
+finish in-flight calls but stop submitting more work; there are no retries.
+`--request-timeout` sets the idle read timeout and elapsed limit checked on
+stream lines, in seconds.
+
+Optional repeatable `--metrics-url` samples explicit Prometheus exporters about
+once a second into `metrics-N.jsonl` in argument order (vLLM, TensorFold and
+DCGM device samples when exposed). Neither metrics nor tokenizer requests
+receive the gateway key. Missing samples are not zero utilization.
+
 ### Independent replicas and request-level data parallelism
 
 Start matching standalone deployments with the normal `sparkctl up` commands
