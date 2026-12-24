@@ -125,7 +125,7 @@ guard probes pass. Do not re-arm boot recovery for an unqualified plan.
 For rollback, stop only the candidate via its own saved plan, restore the
 prior guard snapshots if published, and restart the previous 1214 plan with
 its original deployment and recipe. Restore the matching recovery pins before
-re-arming and verify both gateways.
+re-arming and verify both gateways. See [recovery](RELOCATION_RECOVERY.md).
 
 ## Runtime selection: one controller
 

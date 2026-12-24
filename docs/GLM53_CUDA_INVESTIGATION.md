@@ -26,6 +26,12 @@ The current logging deployment improves evidence for #1; it does not prevent CUD
 The private archive contains the original incident logs, kernel/system/sysstat records, full diagnostic clients and outputs, private container inspection, #2 hardware evidence and handoff archive, source snapshots, logging rollout evidence and exact recovery state. Original temporary copies were not deleted. The archive is a point-in-time snapshot, not a continuous log collector.
 
 **Never copy raw logs, request bodies, `.env`, credentials, container-inspect dumps, or the private archive into Git.** Repository documentation records sanitized conclusions and artifact names, not raw evidence. Live Docker logs also remain outside the checkout.
+- **2026-10-17 incident preservation** (container preservation for the CUDA fault +
+  coordinator hang): see
+  [2026-10-17 incident preservation & cleanup record](INCIDENT_2026-10-17_CONTAINER_PRESERVATION.md).
+  Heavy preserved payload was removed in the December 2026 storage cleanup; the
+  metadata/receipts/checksums are retained under
+  `logs/incidents/container-preservation-20261017-metadata/`.
 
 ## Original incident and working hypotheses
 

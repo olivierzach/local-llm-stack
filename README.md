@@ -1,5 +1,13 @@
 # Local LLM Stack
 
+## Existing station relocation and recovery
+
+Start with [two-Spark recovery](docs/RELOCATION_RECOVERY.md) for the existing
+**Mia 1214** service. Verify the saved deployment, sources and backups before
+startup. The older 512K/K5, 1M/K2 and GLM instructions are historical.
+
+**Do not run generic `make up`, `make init` or fresh-host setup to recover the existing station.** Those sections are installation/lab instructions, not a production selection mechanism. The move audit was documentation/source-only; no live recovery or cold boot was performed.
+
 Self-hosted private assistant and fine-tuning lab for this Spark host.
 
 Deep explainers live in [docs/README.md](docs/README.md). For a full reproducible setup, start with [Spark Setup Runbook](docs/spark-setup-runbook.md).
