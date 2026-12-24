@@ -2,6 +2,8 @@
 
 This folder explains the local LLM stack component by component.
 
+Recovering an existing station? See [Existing Two-Spark Station Recovery](RELOCATION_RECOVERY.md).
+
 Start here:
 
 0. [Spark Setup Runbook](spark-setup-runbook.md)
@@ -32,5 +34,3 @@ Start here:
 25. [Source Reconciliation And Deployment Hygiene](SOURCE_RECONCILIATION.md)
 26. [Local-First Operations Without Interrupting GLM](LOCAL_FIRST_OPERATIONS_PLAN.md)
 27. [Flux/LTX GPU Qualification And Production Recovery](GENERATION_QUALIFICATION.md)
-28. [Inkling 2 Mini on the Spark Pair](INKLING_2_MINI.md)
-29. [Existing Two-Spark Station Recovery](RELOCATION_RECOVERY.md)
