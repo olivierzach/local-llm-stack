@@ -1,0 +1,24 @@
+services:
+  qwen-mini-transport:
+    image: sha256:a7ec324e5bb322cfa5e120e3c80a1f425a3aee9295916c260a643580b2024137
+    pull_policy: never
+    container_name: local-qwen-mini-transport
+    network_mode: container:local-llm-stack-context-guard-1
+    user: '1000:1000'
+    entrypoint: [python, -B, /transport.py]
+    command: [--socket, /run/qwen-mini/worker.sock, --key-file, /run/qwen-mini/key]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    cpus: 1
+    pids_limit: 64
+    logging:
+      driver: local
+      options:
+        max-size: 1m
+        max-file: '2'
+    volumes:
+      - ${QWEN_MINI_STACK_ROOT:-/home/statsparrot/projects/local-llm-stack}/scripts/qwen-mini-transport.py:/transport.py:ro
+      - ${QWEN_MINI_STACK_ROOT:-/home/statsparrot/projects/local-llm-stack}/data/context-guard-routes/qwen-mini:/run/qwen-mini:ro

@@ -21,3 +21,16 @@ def test_tool_acceptance_requires_matching_read_and_final_answer(invalid):
     if invalid:
         with pytest.raises(RuntimeError): probe.validate(events,Path('/fixture'),'nonce')
     else: assert probe.validate(events,Path('/fixture'),'nonce')==1
+
+
+@pytest.mark.parametrize('path', ['verification.txt', './verification.txt', '../elsewhere/verification.txt'])
+def test_relative_read_is_scoped_to_probe_working_directory(path):
+    events = [{'type': 'tool_execution_start', 'toolName': 'read', 'toolCallId': 'c', 'args': {'path': path}},
+              {'type': 'tool_execution_end', 'toolCallId': 'c', 'result': 'nonce'},
+              {'type': 'agent_end', 'messages': [{'role': 'assistant', 'content': [{'type': 'text', 'text': 'nonce'}]}]}]
+    fixture = Path('/probe/verification.txt')
+    if path.startswith('..'):
+        with pytest.raises(RuntimeError):
+            probe.validate(events, fixture, 'nonce')
+    else:
+        assert probe.validate(events, fixture, 'nonce') == 1

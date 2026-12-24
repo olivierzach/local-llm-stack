@@ -14,7 +14,40 @@ Existing single-host Compose and Make workflows continue to work. The
 [implementation record](docs/CLUSTER_IMPLEMENTATION.md) distinguishes tested
 capabilities from pending hardware and client acceptance.
 
-## GLM with optional Spark speech
+## Mac mini Qwen through OMP
+
+On the mini, run `omp --model spark-context-guard/local-qwen3-4b-mini` for a new session.
+This selects Qwen explicitly; it does not change any OMP role or replace DeepSeek.
+OMP uses its existing authenticated `spark-context-guard` provider on 66f1 (`:4010/v1`).
+Context Guard checks the templated input with the worker’s tokenizer and forwards over
+a private SSH tunnel. Inference runs on the **mini’s Metal GPU**. Weights come from
+the pinned BF16 Spark snapshot once per worker process, not once per prompt.
+
+- **Monitor on the mini:** `curl -fsS http://127.0.0.1:8765/status | jq`.
+  `model_loads`, `requests_completed`, `last_request`, MLX bytes, memory pressure
+  and disk space are visible without logging prompt text. `/health` returns 503 while loading.
+  Port 8765 is a trusted local-process interface, not a LAN endpoint.
+- **Contract:** text, streaming and automatic function calls; 32,768 tokens total,
+  up to 2,048 generated, one request at a time. No vision, thinking mode, structured
+  output, or forced/named function choice. KV is per request; weights stay resident.
+  A direct capacity check processed 32,767 input tokens plus one output token in
+  107 s, peaking at 12.38 GiB MLX memory; that is not an interactive latency target.
+  The guarded OMP two-turn file-read check used 2,178 and 2,254 input tokens.
+- **Recovery:** in the logged-in mini account, use
+  `launchctl kickstart gui/$(id -u)/local.llm-stack.qwen-mini` to start a stopped worker.
+  It stops on critical macOS memory pressure or less than **5 GiB free disk**; clear
+  the condition before restarting. No automatic crash-restart loop. The independent
+  `local.llm-stack.qwen-mini-tunnel` login agent reconnects SSH.
+- **If the legacy Guard container is recreated:** on 66f1, from this repository,
+  `docker compose -p qwen-mini-private -f cluster/qwen-mini-transport.compose.yml up -d --force-recreate`
+  rejoins its new network namespace without publishing any ports. Do not restart DeepSeek.
+- **Deployment evidence:** `data/cluster/qwen-mini-guard-20261119/` on the mini contains
+  the launch plists, registry publication receipt, client backup and acceptance results.
+  Keep the directory private. `scripts/configure-omp-qwen-mini.py` can reapply only this
+  model’s OMP override from the publication receipt; `omp models refresh spark-context-guard`
+  refreshes discovery.
+
+## Historical October 17 GLM with optional Spark speech
 
 For Fam-Chat speech on either Spark while GLM remains resident, use
 `cluster/deployments/glm53-tp2-256k-dflash2-tts-e8f1.json`. Its dedicated
