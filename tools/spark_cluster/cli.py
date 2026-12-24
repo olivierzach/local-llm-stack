@@ -67,6 +67,12 @@ def inspect(p):
     results = {node: call(p, node, "status") for node in p["nodes"]}
     healthy = all(s["containers"] and all(c["state"] == "running" and c["health"] == "healthy"
                                         for c in s["containers"]) for s in results.values())
+    if p["recipe"]["kind"] == "tensorfold":
+        healthy = healthy and all(
+            len(s["containers"]) == len(p["compose"][node]["services"])
+            and (s["reservation"] or {}).get("digest") == p["digest"]
+            and set(s["reservation"]["container_ids"]) == {c["id"] for c in s["containers"]}
+            for node, s in results.items())
     return {"owner": p["owner"], "healthy": healthy, "nodes": results}
 
 
@@ -77,6 +83,7 @@ def up(p, timeout, output):
     for node, compose in p["compose"].items():
         save_json(output / f"compose-{node}.json", compose)
     cleanup = []
+    identities = set()
     try:
         for node in sorted(p["nodes"]):
             existing = call(p, node, "status")["reservation"]
@@ -86,6 +93,10 @@ def up(p, timeout, output):
                 cleanup.append(node)
             result = call(p, node, "reserve")
             emit({"node": node, **result})
+            if p["recipe"]["kind"] == "tensorfold":
+                identities.add(result["runtime_identity"])
+        if len(identities) > 1:
+            raise RuntimeError("TensorFold ranks disagree on image, assets or rank secret")
         for node in p["deployment"]["nodes"]:
             emit({"node": node, "start": call(p, node, "start")})
         deadline = time.monotonic() + timeout
@@ -170,6 +181,12 @@ def main(argv=None):
                 reports[node_id] = call(p, node_id, 'preflight')
             except Exception as exc:
                 reports[node_id] = {'launchable': False, 'error': str(exc)}
+        if p['recipe']['kind'] == 'tensorfold':
+            identities = {check['details'] for report in reports.values() for check in report.get('checks', [])
+                          if check['check'] == 'tensorfold-runtime' and check['passed']}
+            if len(identities) > 1:
+                for report in reports.values():
+                    report.update(launchable=False, error='TensorFold runtime identities differ between ranks')
         result = {'owner': p['owner'], 'digest': p['digest'], 'nodes': reports,
                   'launchable': all(report['launchable'] for report in reports.values()),
                   'recipe_validation': p['recipe']['validation']}
@@ -187,6 +204,8 @@ def main(argv=None):
         for node in p["deployment"]["nodes"]:
             emit({"node": node, "cache": call(p, node, args.action)})
     elif args.action == "collectives":
+        if p["recipe"]["kind"] == "tensorfold":
+            raise ConfigError("vLLM collectives profiling does not apply to TensorFold RoCE")
         from .profile import collectives
         emit(collectives(p, output, call))
     elif args.action == "down":

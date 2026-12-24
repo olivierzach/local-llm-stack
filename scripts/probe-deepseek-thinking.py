@@ -17,10 +17,10 @@ def main():
     root = args.controller.resolve()
     sys.path.insert(0, str(root / 'tools'))
     from spark_cluster.cli import save_json
-    from spark_cluster.config import read, validate_saved_plan
+    from spark_cluster.config import is_deepseek, read, validate_saved_plan
     plan = read(args.saved_plan)
     validate_saved_plan(plan)
-    if (not plan['recipe'].get('deepseek_v4') or plan['recipe']['max_output_tokens'] < 1024
+    if (not is_deepseek(plan['recipe']) or plan['recipe']['max_output_tokens'] < 1024
             or args.output.exists()):
         parser.error('requires a DeepSeek V4 plan with at least 1024 output tokens and a fresh output file')
     chat = runpy.run_path(str(root / 'scripts/qwen38-verify.py'))['chat']

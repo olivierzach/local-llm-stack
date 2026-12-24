@@ -8,7 +8,47 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from spark_cluster import config
-from spark_cluster.deepseek_acceptance import verify, verify_pair
+from spark_cluster.deepseek_acceptance import run_bounded, verify, verify_pair
+
+
+def test_acceptance_timeout_stops_inference_grandchild():
+    import os
+    import select
+    import signal
+    import subprocess
+
+    reader, writer = os.pipe()
+    child = "import os,time; print(os.getpid(), flush=True); time.sleep(30)"
+    parent = "import subprocess,sys; subprocess.Popen([sys.executable, '-c', sys.argv[1]]).wait()"
+    output = b''
+    try:
+        with os.fdopen(writer, 'wb') as stream:
+            with pytest.raises(subprocess.TimeoutExpired):
+                run_bounded([sys.executable, '-c', parent, child], timeout=1, stdout=stream)
+        # EOF proves the inference descendant also released its output pipe,
+        # rather than continuing after only its make-like parent was killed.
+        while True:
+            assert select.select([reader], [], [], 1)[0], 'inference child survived timeout'
+            chunk = os.read(reader, 4096)
+            if not chunk:
+                break
+            output += chunk
+        assert output.strip().isdigit(), 'child never started'
+    finally:
+        os.close(reader)
+        if output.strip().isdigit():
+            try:
+                os.kill(int(output), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_acceptance_command_failure_cannot_pass():
+    import subprocess
+
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        run_bounded([sys.executable, '-c', 'raise SystemExit(7)'], timeout=1)
+    assert failure.value.returncode == 7
 
 
 @pytest.fixture
@@ -32,6 +72,31 @@ def accepted(tmp_path):
             (folder / name).write_text(json.dumps(value))
         pairs.append((plan, folder))
     return pairs
+
+
+@pytest.mark.parametrize('variant', ['512k', '1214'])
+def test_mia_requires_concurrent_evidence_for_its_own_plan(accepted, variant):
+    _, folder = accepted[0]
+    inventory, recipe, deployment = config.load(ROOT, ROOT / 'cluster/inventory.json',
+        ROOT / f'cluster/deployments/deepseek-tp2-mia-{variant}-66f1.json')
+    # Exercise the concurrent contract independently of the installed recovery recipe.
+    recipe['max_num_seqs'] = 2
+    plan = config.plan(inventory, recipe, deployment)
+    for path in folder.rglob('*.json'):
+        data = json.loads(path.read_text())
+        data['deployment_digest'] = plan['digest']
+        if path.name == 'tools.json' and variant == '1214':
+            data['checks'].extend({'test': name} for name in
+                                  ['parallel-call', 'parallel-result', 'vision-True', 'vision-False'])
+        path.write_text(json.dumps(data))
+    with pytest.raises(config.ConfigError, match='concurrent serving'):
+        verify(plan, folder)
+    levels = [{'target_prompt_tokens': size, 'concurrency': c, 'records': [{}] * 4}
+              for size in (1024, 8192) for c in config.deepseek_concurrency(plan['recipe'])]
+    profile = dict(complete=True, deployment_digest=plan['digest'], levels=levels[:-1])
+    (folder / 'serving/concurrency.json').write_text(json.dumps(profile))
+    with pytest.raises(config.ConfigError, match='concurrent serving'):
+        verify(plan, folder)
 
 
 def test_requires_both_coordinator_roles_for_same_recipe(accepted):

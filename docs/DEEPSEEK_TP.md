@@ -3,6 +3,130 @@
 This is a separate two-node deployment; the existing single-node `deepseekv4-*`
 recipes and weights remain available on either Spark.
 
+## Mia 1214 and 0731: separate recipes
+
+`DEEPSEEK_TP_RUNTIME=mia-1214` selects [Mia's two-Spark TensorFold
+v1.5.2 release](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/tree/v1.5.2)
+and [EXL3 v3 weights](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw/tree/d6b31baf100cc5952ca854a1111f7bbf0bf7545f).
+It uses TP2 over both RoCE rails,
+DSpark width 5, copy drafting, graphs and FP8 prefill. Two slots share a
+1,048,576-token pool with prompt reuse; **not** two simultaneous 1M prompts. The request limit
+is 1,048,576 tokens including up to 32,768 output tokens. The loopback-only
+vision sidecar loads weights on the first image request and releases them
+after a minute idle. Use the existing gateways, not fabric port 8126.
+
+Image-bearing conversations can reuse the cached prompt past an unchanged image.
+Swapping images invalidates the image and later rows, not the preceding text.
+This is prompt reuse, not a guarantee that the vision encoder skips every
+repeated image. With a free slot and KV space, short requests can progress
+between 2,048-row pieces of a long prompt.
+
+Keep the release-specific `mia-1214/releases/<source revision>` directory,
+the previous packer image, and the verified Engram tables on both Sparks.
+Never overwrite rollback packs or mix plan-specific kernel or session data.
+
+`DEEPSEEK_TP_RUNTIME=mia` retains 0731, vLLM, the 512K limit and
+`local-deepseek-v4-flash-mia`. Its source now requests two sequences. The
+one-sequence recovery plan, boot configuration and earlier results are not
+two-sequence evidence. These recipes are alternatives on the same two GPUs.
+
+### Offline plans and Context Guard preview
+
+```sh
+out=$(mktemp -d "$PWD/data/cluster/mia-preview-XXXXXXXX")
+for head in e8f1 66f1; do
+  for runtime in mia mia-1214; do
+    make deepseek-tp-plan DEEPSEEK_TP_RUNTIME="$runtime" COORDINATOR="$head" OUTPUT="$out/$runtime-$head"
+  done
+done
+.venv/bin/python scripts/render-deepseek-mia-route.py --version 1214 \
+  --coordinator e8f1 --registry "$REGISTRY_SNAPSHOT" --output "$out/preview"
+.venv/bin/python scripts/update-omp-deepseek-thinking.py \
+  --saved-plan "$out/mia-1214-e8f1/plan.json" --output "$out/omp"
+```
+
+Keep previews private. They do not publish or change defaults. The new model
+ID is `local-deepseek-v4-1-flash-1214-mia` at the existing 4010 and 4110
+OpenAI-compatible endpoints, with the same credentials. Thinking defaults
+off; high is opt-in. Native prompt counting includes tools, thinking and
+media. A missing or incompatible tokenizer fails the request rather than
+estimating. Do not deploy the unpatched upstream image.
+
+After a peer reboot the RoCE address index can change. Check `tensorfold-gid`
+in preflight: each Spark needs one common index for its two configured RoCE v2
+addresses, but the two Sparks can have different indices. Startup rechecks the
+reserved index. Do not reset networking or change the saved model plan to force
+both machines to use index 3.
+
+### CPU-only staging
+
+Run from the controller checkout. Keep the existing HF cache and image tags.
+The staging directory is `~/projects/local-llm-stack/data/mia-1214` on each
+Spark. The download is resumable; the model goes to both hosts, the two
+original Engram shards only to e8f1. Eight simultaneous HTTPS reads share
+the remaining shards, reconnecting slow transfers. Only contiguous data is
+saved for resume. The model copy and peer checksum run alongside the Engram
+download. Internet downloads are uncapped. Peer copies of
+weights, Engram packs and assets are limited to 500 MiB/s. Transfers run
+at low priority and check free space and hashes.
+
+```sh
+d=cluster/deployments/deepseek-tp2-mia-1214-e8f1.json
+python3 scripts/stage-mia-1214-engine.py stage
+python3 scripts/prepare-mia-1214-assets.py --deployment "$d" --phase identity
+for h in spark-e8f1-wired spark-66f1-wired; do
+  ssh "$h" 'mkdir -p ~/projects/local-llm-stack/data/mia-1214/staging'
+  scp scripts/stage-mia-1214-weights* cluster/model-downloads/deepseek-v41-1214-*.json \
+    "$h:projects/local-llm-stack/data/mia-1214/staging/"
+done
+ssh spark-e8f1-wired 'cd ~/projects/local-llm-stack/data/mia-1214 && nice -n 19 ionice -c 3 bash staging/stage-mia-1214-weights-pair.sh'
+python3 scripts/stage-mia-1214-engine.py build --node e8f1
+make deepseek-tp-prepare DEEPSEEK_TP_RUNTIME=mia-1214 COORDINATOR=e8f1
+```
+
+The last step packs Engram tables, copies the peer rank and prepares CPU
+assets. Repeat for `COORDINATOR=66f1` before alternate-role qualification.
+If downloads and the build are already running, use `--phase cpu --after-staging`
+with `scripts/prepare-mia-1214-assets.py --deployment "$d"` instead of Make
+to wait on both locks. No GPU work is queued. Inspect `weights-stage.log`,
+`build.log` and `python3 scripts/stage-mia-1214-engine.py status` before
+proceeding. A failed or interrupted stage must be resumed before use.
+
+### Later, in an authorized exclusive GPU window only
+
+Use the same committed controller release on both Sparks, including both
+Context Guard implementations. Keep the qualified rollback release and
+saved plan. Pause conflicting boot recovery before the window; never clear
+a different project's reservation. Sync the built image only with an idle
+peer. AOT uses a separate workload lease on e8f1; it is **not** CPU staging.
+
+```sh
+python3 scripts/stage-mia-1214-engine.py sync --node e8f1
+python3 scripts/prepare-mia-1214-assets.py --deployment "$d" --phase aot
+make deepseek-tp-up DEEPSEEK_TP_RUNTIME=mia-1214 COORDINATOR=e8f1 OUTPUT="$out/started"
+# From a participating Spark, using the exact saved plan:
+make deepseek-tp-context-accept PLAN="$out/started/plan.json" OUTPUT="$out/qualification" SWEEP=1
+make deepseek-tp-down PLAN="$out/started/plan.json"
+```
+
+If AOT is interrupted, verify compilation stopped before `--phase release-aot`.
+Repeat AOT and qualification with the alternate deployment and fresh output
+paths. Compare fresh/cached prefill, sustained decode, concurrent throughput,
+tool and vision results, and memory pressure. For a smaller diagnostic trial,
+use `jq '.context_tokens=524288 | .max_num_seqs=2 | .tensorfold.pool_tokens=1048576 | .capabilities.vision=false' cluster/recipes/deepseek-v41-1214-1m-mia.json`
+and pass the resulting `--recipe-file` to CPU preparation, AOT and
+`scripts/sparkctl render`/`up`. Never reuse the larger plan's assets or receipts.
+
+Only after both roles pass, start the chosen exact plan and use
+`make deepseek-tp-publish` on each Spark with `PLAN`, `ACCEPTANCE`
+(the qualification's `acceptance/` subdirectory), `ALTERNATE_PLAN`,
+`ALTERNATE_ACCEPTANCE` and fresh `OUTPUT`. Refresh client catalogs after
+guard probes pass. Do not re-arm boot recovery for an unqualified plan.
+For rollback, stop only the candidate via its own saved plan, restore the
+prior guard snapshots if published, and restart the previous 1214 plan with
+its original deployment and recipe. Restore the matching recovery pins before
+re-arming and verify both gateways. See [recovery](RELOCATION_RECOVERY.md).
+
 ## Runtime selection: one controller
 
 Eugr DeepSeek, Mia DeepSeek, and GLM all use `scripts/sparkctl` and the same
@@ -45,7 +169,7 @@ pass `--wheelhouse /path/to/wheels` to that same installer. Offline installation
 still requires pinned hashes and binary wheels; a dependency failure leaves
 the previous controller and shared recovery state intact.
 
-**Mia's qualified recipe is 512K, not 1M.** It uses a 524,288-token context,
+**Mia 0731's previously qualified recipe was 512K.** It used a 524,288-token context,
 concurrency 1, a 0.78 GPU-memory fraction, BF16 expert activations, FP8 KV,
 DSpark K=5, an 8,192-token prefill budget, and asynchronous scheduling.
 Both coordinator roles passed the exact-plan acceptance below. The startup

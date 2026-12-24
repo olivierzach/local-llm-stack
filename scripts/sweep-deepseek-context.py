@@ -9,7 +9,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from spark_cluster.config import read, validate_saved_plan
+from spark_cluster.config import is_deepseek, read, validate_saved_plan
 from spark_cluster.cli import save_json
 
 
@@ -19,7 +19,7 @@ def main():
     p.add_argument('--output', type=Path, required=True)
     args = p.parse_args()
     plan = read(args.saved_plan); validate_saved_plan(plan)
-    if not plan['recipe'].get('deepseek_v4'): p.error('requires a DeepSeek plan')
+    if not is_deepseek(plan['recipe']): p.error('requires a DeepSeek plan')
     args.output.mkdir(parents=True, exist_ok=False)
     report = {'complete': False, 'deployment_digest': plan['digest'], 'started_at': time.time(), 'results': []}
     try:

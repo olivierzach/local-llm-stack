@@ -14,9 +14,11 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import socket
 import sys
 import threading
+import time
 from urllib.parse import urlparse
 
 import requests
@@ -38,7 +40,7 @@ def validate_registry(registry):
         name(alias)
         fields(r, ("base_url", "upstream_model", "context_tokens", "max_output_tokens", "capabilities"),
                ("tokenizer_base_url", "health_url", "upstream_key_env", "deployment_digest", "model_root", "replicas",
-                "request_timeout_s", "tokenizer_timeout_s"))
+                "request_timeout_s", "tokenizer_timeout_s", "backend", "default_chat_template_kwargs"))
         endpoints = [r]
         if 'replicas' in r:
             require(isinstance(r['replicas'],list) and 2 <= len(r['replicas']) <= 32,'replicas must contain 2..32 endpoints')
@@ -58,6 +60,17 @@ def validate_registry(registry):
                 require(u.scheme in ("http", "https") and u.hostname and not u.username and
                         not u.password and not u.query and not u.fragment, "invalid registry URL")
             require(endpoint["base_url"].endswith("/v1"), "base_url must end with /v1")
+        if 'backend' in r:
+            require(r['backend'] == 'tensorfold', 'unsupported native backend')
+            require(r.get('model_root') == '/model' and
+                    r.get('tokenizer_base_url') == r['base_url'].removesuffix('/v1') and
+                    r.get('health_url') == r['base_url'].removesuffix('/v1') + '/health',
+                    'TensorFold requires native health and prompt tokenization on the model endpoint')
+        if 'default_chat_template_kwargs' in r:
+            defaults = r['default_chat_template_kwargs']
+            fields(defaults, ('thinking', 'reasoning_effort'))
+            require(type(defaults['thinking']) is bool and defaults['reasoning_effort'] == 'high',
+                    'invalid native thinking defaults')
         if 'model_root' in r: absolute(r['model_root'])
         require(isinstance(r["upstream_model"], str) and r["upstream_model"], "upstream model required")
         integer(r["context_tokens"], 256, 2097152)
@@ -93,6 +106,9 @@ def from_plans(plans, replicas=False):
                 "context_tokens": e["context_tokens"], "max_output_tokens": e["max_output_tokens"],
                 "capabilities": e["capabilities"],
                 "model_root":"/cache/hub/models--"+p['recipe']['model'].replace('/','--')+'/snapshots/'+p['recipe']['revision']}
+            if p['recipe']['kind'] == 'tensorfold':
+                routes[alias].update(backend='tensorfold', model_root='/model',
+                    default_chat_template_kwargs=p['recipe']['default_chat_template_kwargs'])
             if e['context_tokens'] > 65536:
                 # Long prefill can exceed the legacy 180-second read timeout.
                 # Bind these bounds to the route snapshot, not every model.
@@ -155,8 +171,12 @@ def live(route):
             with requests.get(route['base_url']+'/models',timeout=2) as response:
                 response.raise_for_status()
                 models=response.json()['data']
-            return isinstance(models,list) and any(isinstance(m,dict) and m.get('id') == route['upstream_model'] and m.get('root') == route['model_root'] and
-                       m.get('max_model_len') == route['context_tokens'] for m in models)
+            return isinstance(models, list) and any(
+                isinstance(m, dict) and m.get('id') == route['upstream_model'] and
+                m.get('max_model_len') == route['context_tokens'] and
+                (m.get('owned_by') == 'tensorfold' if route.get('backend') == 'tensorfold'
+                 else m.get('root') == route['model_root'])
+                for m in models)
         return True
     except (requests.RequestException,ValueError,KeyError,TypeError):
         return False
@@ -193,55 +213,143 @@ class ReplicaPool:
             if self.active[key]==0: del self.active[key]
 
 
+class _StreamClientMonitor:
+    """Watch the downstream socket without consuming bytes or polling prefill."""
+
+    def __init__(self, handler, response):
+        self.client = handler.connection
+        self.writer = handler.wfile
+        self.interval = handler.heartbeat_interval_s
+        self.lock = threading.Lock()
+        self.stopped = False
+        self.cancelled = False
+        self.next_heartbeat = None
+        self.wakeup, self.waker = socket.socketpair()
+        self.cancel_socket = None
+        try:
+            self.cancel_socket = socket.fromfd(response.raw.fileno(), socket.AF_INET, socket.SOCK_STREAM)
+        except (AttributeError, OSError, ValueError):
+            pass
+        # post_upstream uses requests.post, whose private, one-request Session
+        # is closed before it returns. This response cannot lend its connection
+        # to another request. A dup protects against descriptor reuse, NOT reuse
+        # of the same TCP connection: do not use this with a shared Session.
+        self.worker = threading.Thread(target=self._watch, daemon=True)
+
+    def _stop_locked(self):
+        if not self.stopped:
+            self.stopped = True
+            self.waker.send(b'\0')
+
+    def _cancel_locked(self):
+        if self.stopped:
+            return
+        self.cancelled = True
+        if self.cancel_socket is not None:
+            try:
+                self.cancel_socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        self._stop_locked()
+
+    def start_heartbeats(self):
+        with self.lock:
+            self.next_heartbeat = time.monotonic() + self.interval
+            self.waker.send(b'\0')
+
+    def write(self, data):
+        with self.lock:
+            if self.cancelled:
+                raise BrokenPipeError()
+            if self.next_heartbeat is not None and guard.sse_data(data).strip() == b'[DONE]':
+                self._stop_locked()
+            return self.writer.write(data)
+
+    def flush(self):
+        with self.lock:
+            return self.writer.flush()
+
+    def _watch(self):
+        watch_client = True
+        while True:
+            with self.lock:
+                if self.stopped:
+                    return
+                timeout = (None if self.next_heartbeat is None else
+                           max(0, self.next_heartbeat - time.monotonic()))
+            ready, _, _ = select.select(
+                [self.wakeup, self.client] if watch_client else [self.wakeup], [], [], timeout)
+            if self.wakeup in ready:
+                self.wakeup.recv(4096)
+            with self.lock:
+                if self.stopped:
+                    return
+                try:
+                    if self.client in ready:
+                        if not self.client.recv(1, socket.MSG_PEEK):
+                            self._cancel_locked()
+                            return
+                        # Unconsumed/pipelined bytes are not a disconnect. Do
+                        # not drain them or spin on a permanently readable fd.
+                        watch_client = False
+                    if self.next_heartbeat is not None and time.monotonic() >= self.next_heartbeat:
+                        self.writer.write(b': context-guard keepalive\n\n')
+                        self.writer.flush()
+                        self.next_heartbeat = time.monotonic() + self.interval
+                        watch_client = True
+                except OSError:
+                    self._cancel_locked()
+                    return
+
+    def stop(self):
+        with self.lock:
+            self._stop_locked()
+
+    def close(self):
+        self.stop()
+        self.worker.join()
+        if self.cancel_socket is not None:
+            self.cancel_socket.close()
+        self.wakeup.close()
+        self.waker.close()
+
+
 class GatewayHandler(guard.ContextGuardHandler):
     heartbeat_interval_s = 15
 
-    def relay_chat_events(self, response):
-        if not getattr(self, '_route', {}).get('request_timeout_s'):
-            return super().relay_chat_events(response)
-        # Keep socket-read timeouts alive during long prefill. Comments carry no
-        # model content and do not manufacture successful completion. The base
-        # relay still validates every event and requires the real [DONE].
-        original = self.wfile
-        lock = threading.Lock()
-        stopped = threading.Event()
-        # Own a duplicate of this response's socket so a disconnected client
-        # can interrupt a blocking upstream read without racing descriptor reuse.
-        cancel_socket = None
+    def relay_response(self, response, *, stream, **kwargs):
+        route = getattr(self, '_route', {})
+        event_stream = (stream and response.ok and kwargs.get('payload') is not None and
+                        response.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() == 'text/event-stream')
+        if not event_stream or not (route.get('request_timeout_s') or route.get('backend') == 'tensorfold'):
+            return super().relay_response(response, stream=stream, **kwargs)
+        # The base handler is HTTP/1.0: close_connection is already true for a
+        # healthy client, and buffered requests clients need not read SSE live.
+        # Observe the socket instead, before even sending downstream headers.
+        # requests.post must first return upstream headers; that synchronous
+        # wait (and prompt tokenization) is outside this monitor's lifetime.
+        monitor = _StreamClientMonitor(self, response)
+        self._stream_monitor = monitor
+        self.wfile = monitor
+        monitor.worker.start()
         try:
-            cancel_socket = socket.fromfd(response.raw.fileno(), socket.AF_INET, socket.SOCK_STREAM)
-        except (AttributeError, OSError, ValueError):
-            pass
-        class Writer:
-            def write(self, data):
-                with lock:
-                    if guard.sse_data(data).strip() == b'[DONE]': stopped.set()
-                    return original.write(data)
-            def flush(self):
-                with lock: return original.flush()
-        self.wfile = Writer()
-        def heartbeat():
-            while not stopped.wait(self.heartbeat_interval_s):
-                try:
-                    with lock:
-                        if stopped.is_set(): return
-                        original.write(b': context-guard keepalive\n\n')
-                        original.flush()
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                    stopped.set()
-                    if cancel_socket is not None:
-                        try: cancel_socket.shutdown(socket.SHUT_RDWR)
-                        except OSError: pass
-                    return
-        worker = threading.Thread(target=heartbeat, daemon=True)
-        worker.start()
+            return super().relay_response(response, stream=stream, **kwargs)
+        finally:
+            monitor.close()
+            self.wfile = monitor.writer
+            del self._stream_monitor
+
+    def relay_chat_events(self, response):
+        monitor = getattr(self, '_stream_monitor', None)
+        if monitor is None:
+            return super().relay_chat_events(response)
+        monitor.start_heartbeats()
         try:
             return super().relay_chat_events(response)
         finally:
-            stopped.set()
-            worker.join(timeout=1)
-            if cancel_socket is not None: cancel_socket.close()
-            self.wfile = original
+            # Also stop on backend errors/EOF before relay_response closes the
+            # response; the monitor must not outlive the upstream relay.
+            monitor.stop()
 
     @property
     def config(self):
@@ -328,7 +436,8 @@ class GatewayHandler(guard.ContextGuardHandler):
             self.write_json(400, {"error": {"message": "messages must be a list of objects"}})
             return
         image_input = any(isinstance(m.get("content"), list) and any(
-            isinstance(part, dict) and part.get("type") in ("image_url", "input_image") for part in m["content"])
+            isinstance(part, dict) and part.get("type") in (
+                "image", "image_url", "input_image", "video", "video_url", "input_video") for part in m["content"])
             for m in messages)
         if image_input and not caps["vision"]:
             self.write_json(400, {"error": {"message": "This deployment does not support vision"}})
@@ -360,6 +469,8 @@ class GatewayHandler(guard.ContextGuardHandler):
                     self.server.config.request_timeout_for(route['upstream_model']))},
             tokenizer_timeout_s=route.get('tokenizer_timeout_s', self.server.config.tokenizer_timeout_s),
             tokenizer_models={alias: route["upstream_model"]},
+            tokenizer_required_models={alias} if route.get('backend') == 'tensorfold' else set(),
+            model_template_defaults={alias: route.get('default_chat_template_kwargs', {})},
             tokenizer_base_urls={alias: route["tokenizer_base_url"]} if route.get("tokenizer_base_url") else {})
         try:
             super().do_POST()
@@ -380,6 +491,14 @@ class GatewayHandler(guard.ContextGuardHandler):
                     result[key] = min(result[key], self._route["max_output_tokens"])
         return result
 
+    def emergency_fit_payload(self, payload, limit, reserved_output):
+        if getattr(self, '_route', {}).get('backend') == 'tensorfold':
+            # Never turn media into JSON text, drop tool schemas/results, or
+            # change thinking mid-turn to squeeze a native prompt into context.
+            # Preserve the current turn and return a guarded 422 if it cannot fit.
+            return self.sanitize_max_tokens(payload)
+        return super().emergency_fit_payload(payload, limit, reserved_output)
+
     def post_upstream(self, headers, payload):
         wire = dict(payload)
         wire["model"] = self._route["upstream_model"]
@@ -387,12 +506,15 @@ class GatewayHandler(guard.ContextGuardHandler):
 
     def summarize_messages(self, messages, *, model, headers):
         transcript = guard.transcript_from_messages(messages, self.config.compact_source_chars)
-        payload = {"model": self._route["upstream_model"], "messages": [
+        payload = {"model": model, "messages": [
             {"role": "system", "content": "Summarize this conversation to continue it. Preserve goals, decisions, constraints, file paths and unresolved tasks. Do not invent facts."},
             {"role": "user", "content": transcript}], "temperature": 0,
             "max_tokens": min(self.config.summary_tokens, self._route["max_output_tokens"]), "stream": False}
+        payload = self.apply_model_defaults(payload)
+        payload['model'] = self._route['upstream_model']
         try:
-            r = requests.post(self.upstream_base_chat_url(), headers=headers, json=payload, timeout=self.config.timeout_s)
+            r = requests.post(self.upstream_base_chat_url(), headers=headers, json=payload,
+                              timeout=self.config.request_timeout_for(payload['model']))
             try:
                 r.raise_for_status()
                 summary = guard.extract_response_text(r.json()).strip()
@@ -409,7 +531,8 @@ def serve(registry_path, host, port, key):
     validate_registry(read(registry_path))
     args = guard.parser().parse_args([])
     cfg = guard.build_config(args)
-    required = {'tokenizer_models', 'tokenizer_base_urls', 'model_timeouts'}
+    required = {'tokenizer_models', 'tokenizer_base_urls', 'model_timeouts',
+                'tokenizer_required_models', 'model_template_defaults'}
     require(required <= set(cfg.__dataclass_fields__),
             'Gateway requires a matching context-guard-proxy.py dependency; refresh both files')
     cfg.headroom_tokens = 512

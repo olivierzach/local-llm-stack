@@ -1,14 +1,46 @@
 """Require exact, untraced DeepSeek serving evidence before publishing an alias."""
+import os
 from pathlib import Path
+import signal
+import subprocess
 
-from .config import read, require, validate_saved_plan
+from .config import deepseek_concurrency, read, require, validate_saved_plan
+
+
+def run_bounded(argv, *, timeout, **kwargs):
+    """Bound the entire probe tree, including make's active Python child."""
+    with subprocess.Popen(argv, start_new_session=True, **kwargs) as process:
+        try:
+            code = process.wait(timeout=timeout)
+            if code:
+                raise subprocess.CalledProcessError(code, argv)
+        except BaseException:
+            # A timeout on subprocess.run only kills the direct child. The
+            # make/sweep/serving wrappers also own inference grandchildren.
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            finally:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+            raise
 
 
 def verify(plan, directory):
     validate_saved_plan(plan)
     ds = plan['recipe'].get('deepseek_v4', {})
-    require(ds.get('moe_force_a16') is True and not ds.get('source_overlays'),
-            'publication requires untraced BF16 expert activations')
+    tensorfold = plan['recipe']['kind'] == 'tensorfold'
+    if not tensorfold:
+        require(ds.get('moe_force_a16') is True and not ds.get('source_overlays'),
+                'publication requires untraced BF16 expert activations')
     if plan['recipe'].get('alias') == 'local-deepseek-v4-flash':
         require(plan['recipe'].get('image') ==
                 'eugr/spark-vllm-b12x@sha256:693a1d778e998ccf9d9268d70f5af0f1f397e4a8c0d2ce6e54bb75e22bd1b36b',
@@ -32,7 +64,25 @@ def verify(plan, directory):
     require(len(receipts['thinking'].get('checks', [])) == 4
             and all(r.get('passed') is True for r in receipts['thinking']['checks']),
             'incomplete thinking acceptance')
-    require(set(receipts['serving'].get('checks', [])) == {'decode', 'long-context', 'soak', 'decode-4096'},
+    if tensorfold:
+        required = {'parallel-call', 'parallel-result'}
+        if plan['recipe']['capabilities']['vision']:
+            required.update(('vision-True', 'vision-False'))
+        require(required <= {check.get('test') for check in receipts['tools']['checks']},
+                'incomplete TensorFold tool or vision acceptance')
+    expected = {'decode', 'long-context', 'soak', 'decode-4096'}
+    levels = deepseek_concurrency(plan['recipe'])
+    if levels:
+        expected.add('concurrency')
+        path = directory / 'serving/concurrency.json'
+        require(path.is_file(), 'missing exact-plan concurrent serving evidence')
+        profile = read(path)
+        require(profile.get('complete') is True and profile.get('deployment_digest') == plan['digest']
+                and {(level['target_prompt_tokens'], level['concurrency']) for level in profile['levels']
+                     if len(level['records']) >= max(4, level['concurrency'])}
+                == {(size, count) for size in (1024, 8192) for count in levels},
+                'missing exact-plan concurrent serving evidence')
+    require(set(receipts['serving'].get('checks', [])) == expected,
             'incomplete sustained serving acceptance')
     if plan['recipe']['context_tokens'] > 65536:
         long = read(directory / 'serving/long-context.json')

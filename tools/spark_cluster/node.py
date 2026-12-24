@@ -223,6 +223,115 @@ def verify_rdma_devices(request):
     return {"hca": rail["rdma"], "devices": [str(path) for path in required]}
 
 
+def model_snapshot(request):
+    node, recipe = request['node'], request['recipe']
+    if recipe.get('kind') == 'tensorfold':
+        return Path(node['cache']).parent / 'mia-1214/model'
+    return Path(node['cache']) / 'hub' / ('models--' + recipe['model'].replace('/', '--')) / 'snapshots' / recipe['revision']
+
+
+def _tensorfold_release(request):
+    root = model_snapshot(request).parent
+    tf = request['recipe']['tensorfold']
+    return root / 'releases' / tf['source_revision'] if 'engram_packer' in tf else root
+
+
+def verify_tensorfold(request):
+    """Require completed staging, not just an image tag and a partial download."""
+    root = model_snapshot(request).parent
+    recipe = request['recipe']
+    services = request['compose']['services']
+    rank = services['worker']['environment']['TF_TP_RANK']
+    release = _tensorfold_release(request)
+    image_id = (release / 'image.id').read_text().strip()
+    if not re.fullmatch('sha256:[0-9a-f]{64}', image_id) or image_id != run(
+            ['docker', 'image', 'inspect', '--format', '{{.Id}}', recipe['image']]):
+        raise RuntimeError('Mia image differs from staged build')
+    labels = json.loads(run(['docker', 'image', 'inspect', '--format', '{{json .Config.Labels}}', image_id]))
+    tf = recipe['tensorfold']
+    if (labels.get('org.opencontainers.image.revision') != tf['source_revision']
+            or labels.get('tf.ref') != tf['engine_revision']
+            or labels.get('local.mia.overlay') != tf['overlay_sha256']):
+        raise RuntimeError('Mia engine or tokenizer provenance mismatch')
+    for filename, expected in (
+            ('config.sh', 'e92f1fb5adc058d0c79d938c673b2daf364981c2419a2a63ae9ffd4ae2409ddf'
+             if release != root else 'a6af26ca3ee97176cf11ea8f947c71b3fdca2d0ed2a65daea30b04e268c2e08a'),
+            ('seccomp-io-uring.json', '1c789beb19437a7a5b574d54c5793ee139560ddb65090fb110122e3d2aa9a46b')):
+        if hashlib.sha256((release / 'source/scripts' / filename).read_bytes()).hexdigest() != expected:
+            raise RuntimeError('Mia source mismatch: ' + filename)
+    secret = root / 'rank-secret'
+    if secret.is_symlink() or secret.stat().st_mode & 0o077 or secret.stat().st_size < 32:
+        raise RuntimeError('missing or insecure TensorFold rank secret')
+    weights = json.loads((root / 'model.verified.json').read_text())
+    if not (weights.get('complete') and weights['revision'] == recipe['revision'] and
+            weights['repo'] == recipe['model'] and weights['files']):
+        raise RuntimeError('Mia checkpoint receipt mismatch')
+    state = json.loads((root / 'model.verification-state.json').read_text())
+    for name, info in weights['files'].items():
+        path = root / 'model' / name
+        stat = path.stat()
+        fingerprint = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+        if (path.is_symlink() or stat.st_size != info['size']
+                or state['files'][name] != {'pin': info, 'stat': fingerprint}):
+            raise RuntimeError('Mia checkpoint changed since verification: ' + name)
+    packed = root / ('engram-r' + rank)
+    receipt = json.loads((packed / 'packed.json').read_text())
+    if receipt['revision'] != tf['engram_revision'] or receipt['image'] != tf.get('engram_packer', image_id):
+        raise RuntimeError('wrong Engram revision or packer')
+    for layer in (1, 14):
+        path = packed / f'engram-l{layer}-r{rank}of2.bin'
+        if not path.stat().st_size or path.stat().st_size != receipt['sizes'][path.name]:
+            raise RuntimeError('invalid Engram pack: ' + path.name)
+    assets = root / 'assets' / request['digest']
+    ready = json.loads((assets / 'ready.json').read_text())
+    if ready['digest'] != request['digest'] or ready['image'] != image_id:
+        raise RuntimeError('AOT assets do not match the deployment')
+    for name in ('engram-token-map.bin', 'rope.bin', 'aot/aot.json', 'sigs.json',
+                 'needs-r0.json', 'needs-r1.json'):
+        if not (assets / name).stat().st_size:
+            raise RuntimeError('empty TensorFold asset: ' + name)
+    for name, size in ready['sizes'].items():
+        if (assets / name).stat().st_size != size:
+            raise RuntimeError('incomplete TensorFold asset: ' + name)
+    if hashlib.sha256((assets / 'SHA256SUMS').read_bytes()).hexdigest() != ready['checksum']:
+        raise RuntimeError('TensorFold kernel manifest changed')
+    if 'vision' in services:
+        git = ['git', '-C', str(release / 'source')]
+        if (run(git + ['rev-parse', 'HEAD']) != recipe['tensorfold']['source_revision']
+                or run(git + ['status', '--porcelain', '--', 'tools/vision'])):
+            raise RuntimeError('vision source differs from the pinned checkout')
+    # Return only a fingerprint; the bootstrap credential stays on the Sparks.
+    return hashlib.sha256(secret.read_bytes() + (assets / 'ready.json').read_bytes()).hexdigest()
+
+
+def _tensorfold_gid(rails, root=Path('/sys/class/infiniband')):
+    """Linux can renumber GIDs after a link flap. One index must cover both local HCAs."""
+    indices = set()
+    for rail in rails:
+        port = root / rail['rdma'] / 'ports/1'
+        expected = socket.inet_pton(socket.AF_INET6, '::ffff:' + rail['ip'])
+        matches = []
+        for entry in (port / 'gids').iterdir():
+            if socket.inet_pton(socket.AF_INET6, entry.read_text().strip()) != expected:
+                continue
+            if ((port / 'gid_attrs/types' / entry.name).read_text().strip() == 'RoCE v2'
+                    and (port / 'gid_attrs/ndevs' / entry.name).read_text().strip() == rail['interface']):
+                matches.append(int(entry.name))
+        if len(matches) != 1:
+            raise RuntimeError('expected one matching IPv4 RoCE v2 GID on ' + rail['rdma'])
+        indices.add(matches[0])
+    if len(indices) != 1:
+        raise RuntimeError('TensorFold requires a common RoCE v2 GID index across local rails')
+    return indices.pop()
+
+
+def _check_tensorfold_reservation(request, saved):
+    if saved['runtime_identity'] != verify_tensorfold(request):
+        raise RuntimeError('TensorFold runtime changed after reservation')
+    if saved.get('gid_index') != _tensorfold_gid(request['node']['fabric']):
+        raise RuntimeError('TensorFold RoCE GID changed after reservation')
+
+
 def launch_resource_checks(request):
     """The same fabric port/device admission for diagnostics and reservation."""
     node, deployment, recipe = request["node"], request["deployment"], request["recipe"]
@@ -233,6 +342,12 @@ def launch_resource_checks(request):
         return {"address": address, "port": port}
 
     yield "api-port", lambda: port_check(deployment["port"])
+    if recipe.get("kind") == "tensorfold":
+        if "vision" in request["compose"]["services"]:
+            yield "vision-port", lambda: check_port("127.0.0.1", recipe["tensorfold"]["vision_port"])
+        yield "plan-port", lambda: port_check(deployment["master_port"] + 7)
+        yield "tensorfold-runtime", lambda: verify_tensorfold(request)
+        yield "tensorfold-gid", lambda: _tensorfold_gid(node['fabric'])
     if deployment["mode"] != "single" or "kv_transfer" in recipe:
         yield "rdma-devices", lambda: verify_rdma_devices(request)
     if deployment["mode"] != "single":
@@ -278,7 +393,7 @@ def preflight(request):
         return {'image': recipe['image'], 'architecture': image['Architecture']}
 
     def cache_check():
-        snapshot = Path(node['cache']) / 'hub' / ('models--' + recipe['model'].replace('/', '--')) / 'snapshots' / recipe['revision']
+        snapshot = model_snapshot(request)
         validate_cached_snapshot(snapshot)
         return {'snapshot': str(snapshot), 'weight_shards': len(list(snapshot.glob('*.safetensors'))),
                 'qualification': 'Structural check only; use the model-copy receipt for SHA-256 verification.'}
@@ -301,7 +416,9 @@ def reserve(request):
     old = reservation()
     if old:
         owned(request)
-        return {"reserved": True, "existing": True}
+        if request['recipe'].get('kind') == 'tensorfold':
+            _check_tensorfold_reservation(request, old)
+        return {"reserved": True, "existing": True, **{k: old[k] for k in ('runtime_identity',) if k in old}}
     node, recipe = request["node"], request["recipe"]
     verify_nccl_library(request)
     verify_source_overlays(request)
@@ -320,13 +437,17 @@ def reserve(request):
     image = json.loads(run(["docker", "image", "inspect", recipe["image"]]))[0]
     if image["Architecture"] != {"aarch64": "arm64", "x86_64": "amd64"}[node["architecture"]]:
         raise RuntimeError("container architecture mismatch")
-    snapshot = Path(node["cache"]) / "hub" / ("models--" + recipe["model"].replace("/", "--")) / "snapshots" / recipe["revision"]
-    validate_cached_snapshot(snapshot)
-    for _, action in launch_resource_checks(request):
-        action()
+    validate_cached_snapshot(model_snapshot(request))
+    runtime = {}
+    for label, action in launch_resource_checks(request):
+        result = action()
+        if label == 'tensorfold-runtime':
+            runtime['runtime_identity'] = result
+        elif label == 'tensorfold-gid':
+            runtime['gid_index'] = result
     atomic(STATE / "gpu.json", {"owner": request["owner"], "digest": request["digest"],
-                                "created_at": time.time(), "container_ids": [], "phase": "reserved"})
-    return {"reserved": True, "existing": False}
+                                "created_at": time.time(), "container_ids": [], "phase": "reserved", **runtime})
+    return {"reserved": True, "existing": False, **runtime}
 
 
 def status(request):
@@ -372,6 +493,11 @@ def start(request):
     verify_nccl_library(request)
     verify_source_overlays(request)
     verify_draft_cache(request)
+    if request['recipe'].get('kind') == 'tensorfold':
+        _check_tensorfold_reservation(request, saved)
+        root = model_snapshot(request).parent / 'runtime' / request['digest']
+        for subdir in ('cache', 'sessions', 'prepared'):
+            (root / subdir).mkdir(mode=0o700, parents=True, exist_ok=True)
     folder = STATE / request["owner"]
     folder.mkdir(exist_ok=True, mode=0o700)
     compose = folder / "compose.json"
@@ -380,6 +506,11 @@ def start(request):
     runtime_cache(request, create=True)
     atomic(compose, request["compose"])
     base = ["docker", "compose", "-f", str(compose)]
+    if request['recipe'].get('kind') == 'tensorfold':
+        # Keep the immutable deployment separate from the host's current RDMA binding.
+        binding = folder / "roce.json"
+        atomic(binding, {"services": {"worker": {"environment": {"NCCL_IB_GID_INDEX": str(saved['gid_index'])}}}})
+        base.extend(["-f", str(binding)])
     run(base + ["config", "--quiet"])
     if saved["phase"] == "reserved":
         # Journal intent before create. Recover checks deterministic name+labels
@@ -393,11 +524,25 @@ def start(request):
             raise RuntimeError("created container count mismatch")
         if any(c["Config"]["Labels"].get("io.spark.digest") != request["digest"] for c in items):
             raise RuntimeError("container digest label mismatch")
+        if request['recipe'].get('kind') == 'tensorfold':
+            image_id = (_tensorfold_release(request) / 'image.id').read_text().strip()
+            if any(c['Image'] != image_id for c in items):
+                raise RuntimeError('created TensorFold container image changed')
+            items.sort(key=lambda c: c['Config']['Labels']['com.docker.compose.service'] != 'vision')
         saved["container_ids"] = [c["Id"] for c in items]
         saved["phase"] = "created"
         atomic(STATE / "gpu.json", saved)
     if saved["phase"] == "created":
-        run(["docker", "start"] + saved["container_ids"], timeout=120)
+        ids = saved["container_ids"]
+        if 'vision' in request['compose']['services']:
+            run(['docker', 'start', ids[0]])
+            deadline = time.monotonic() + 60
+            while run(['docker', 'inspect', '--format', '{{.State.Health.Status}}', ids[0]]) != 'healthy':
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('TensorFold vision encoder failed to listen')
+                time.sleep(1)
+            ids = ids[1:]
+        run(["docker", "start"] + ids, timeout=120)
         saved["phase"] = "started"
         atomic(STATE / "gpu.json", saved)
     return status(request)
@@ -454,7 +599,15 @@ def workload_reservation(request, release=False, batch=False):
     if report.get("research_window") not in (None, "released", "restored"):
         raise RuntimeError("research window is unresolved; restore it with its owning project")
     if release:
-        (STATE / "gpu.json").unlink()
+        if saved['owner'].startswith('mia-1214-aot-'):
+            # Compilation is a sequence of short-lived containers. An empty
+            # GPU between ranks does not mean the owner has stopped.
+            root = Path(request['node']['cache']).parent / 'mia-1214'
+            with (root / 'assets.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                (STATE / 'gpu.json').unlink()
+        else:
+            (STATE / 'gpu.json').unlink()
         return {"released": True}
     minimum = request.get("min_available_mib", 16384)
     if type(minimum) is not int or minimum < 1024 or report["memory_mib"]["MemAvailable"] < minimum:
