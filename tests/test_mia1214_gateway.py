@@ -1,6 +1,10 @@
 """Mia's native wire contract at both existing guard entry points; no GPU work."""
 import importlib.util
 import json
+import socket
+import struct
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
 import threading
@@ -57,6 +61,22 @@ class NativeBackend(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.end_headers()
+            self.wfile.flush()
+            if self.server.prefill_mode:
+                self.server.prefill_started.set()
+                if self.server.prefill_mode == 'silent':
+                    # No token or heartbeat from the upstream: only an actual
+                    # gateway-side socket close can unblock this read.
+                    self.connection.settimeout(3)
+                    try:
+                        if self.connection.recv(1) == b'':
+                            self.server.peer_closed.set()
+                    except (ConnectionResetError, ConnectionAbortedError):
+                        self.server.peer_closed.set()
+                    except TimeoutError:
+                        pass
+                    return
+                self.server.prefill_unblock.wait(3)
             self.wfile.write(self.server.events)
         else:
             self.reply(self.server.chat_status, self.server.completion)
@@ -71,6 +91,10 @@ def native(request, tmp_path):
     backend.token_limit = LIMIT
     backend.prompt_contract = 'tensorfold-native-chat-v1'
     backend.tokenized, backend.generated = [], []
+    backend.prefill_mode = None
+    backend.prefill_started = threading.Event()
+    backend.prefill_unblock = threading.Event()
+    backend.peer_closed = threading.Event()
     backend.completion = {'model': ALIAS, 'choices': [{'message': {'role': 'assistant',
         'content': 'done', 'reasoning_content': 'plan'}, 'finish_reason': 'stop'}],
         'usage': {'prompt_tokens': 73, 'completion_tokens': 4, 'total_tokens': 77}}
@@ -99,6 +123,7 @@ def native(request, tmp_path):
     for thread in threads:
         thread.start()
     yield f'http://127.0.0.1:{server.server_port}', backend, registry, path, server
+    backend.prefill_unblock.set()
     for service in (server, backend):
         service.shutdown()
         service.server_close()
@@ -167,6 +192,76 @@ def test_parallel_tool_history_and_media_remain_native(native):
         assert payload['messages'] == messages
         assert payload['tools'] == tools
         assert payload['parallel_tool_calls'] is True
+
+
+@pytest.mark.parametrize('reset', [False, True])
+@pytest.mark.parametrize('before_headers', [False, True])
+def test_native_disconnect_cancels_stalled_prefill_without_waiting_for_keepalive(native, monkeypatch, reset, before_headers):
+    _, backend, _, _, server = native
+    backend.prefill_mode = 'silent'
+    entered_headers, release_headers = threading.Event(), threading.Event()
+    if before_headers:
+        send_response = gateway.GatewayHandler.send_response
+        def gated_headers(handler, *args, **kwargs):
+            entered_headers.set()
+            release_headers.wait(3)
+            return send_response(handler, *args, **kwargs)
+        monkeypatch.setattr(gateway.GatewayHandler, 'send_response', gated_headers)
+    client = socket.create_connection(('127.0.0.1', server.server_port), timeout=3)
+    payload = json.dumps({'model': ALIAS, 'messages': [{'role': 'user', 'content': 'hello'}],
+                          'stream': True}).encode()
+    try:
+        client.sendall((f'POST /v1/chat/completions HTTP/1.0\r\nHost: localhost\r\n'
+                       f'Authorization: Bearer {KEY}\r\nContent-Type: application/json\r\n'
+                       f'Content-Length: {len(payload)}\r\n\r\n').encode() + payload)
+        assert backend.prefill_started.wait(1)
+        if before_headers:
+            assert entered_headers.wait(1)
+        else:
+            received = b''
+            while b'\r\n\r\n' not in received:
+                chunk = client.recv(4096)
+                assert chunk
+                received += chunk
+            assert received.startswith(b'HTTP/1.0 200')
+            assert received.split(b'\r\n\r\n', 1)[1] == b''
+        assert sum(server.replica_pool.active.values()) == 1
+        if reset:
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+        client.close()
+        # Keep the production 15-second heartbeat and 3600-second request
+        # timeout. Neither is a viable cancellation mechanism during prefill.
+        assert backend.peer_closed.wait(1)
+    finally:
+        client.close()
+        release_headers.set()
+    deadline = time.monotonic() + 1
+    while server.replica_pool.active and time.monotonic() < deadline:
+        threading.Event().wait(.01)
+    assert server.replica_pool.active == {}
+    assert len(backend.generated) == 1
+
+
+def test_native_buffered_client_survives_silent_prefill_and_completes(native, monkeypatch):
+    _, backend, _, _, server = native
+    backend.prefill_mode = 'gated'
+    monkeypatch.setattr(gateway.GatewayHandler, 'heartbeat_interval_s', .02)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        # requests' default buffering waits for the whole response. HTTP/1.0
+        # close_connection and the lack of application reads are not EOF.
+        result = executor.submit(chat, native, stream=True)
+        assert backend.prefill_started.wait(1)
+        assert not backend.peer_closed.wait(.1)
+        assert sum(server.replica_pool.active.values()) == 1
+        backend.prefill_unblock.set()
+        response = result.result(timeout=2)
+    assert response.status_code == 200
+    assert b': context-guard keepalive\n\n' in response.content
+    assert response.content.endswith(backend.events)
+    assert response.content.count(b'data: [DONE]') == 1
+    # A later request must not be affected by a late monitor shutdown.
+    backend.prefill_mode = None
+    assert chat(native, stream=True).content == backend.events
 
 
 def test_native_sse_preserves_reasoning_parallel_tools_usage_and_done(native):
