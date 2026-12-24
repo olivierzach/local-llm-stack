@@ -2,6 +2,8 @@
 
 This folder explains the local LLM stack component by component.
 
+Recovering an existing station? See [Existing Two-Spark Station Recovery](RELOCATION_RECOVERY.md).
+
 Start here:
 
 0. [Spark Setup Runbook](spark-setup-runbook.md)
