@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import statistics
+import sys
 import time
 import uuid
 
@@ -13,7 +14,7 @@ import requests
 
 
 def measure(base_url, key, model, prompt, max_tokens, request_timeout=180, capture_text=False,
-            *, temperature=0, messages=None):
+            *, temperature=0, messages=None, deadline_s=None):
     session = requests.Session()
     session.trust_env = False
     if key: session.headers['Authorization'] = 'Bearer ' + key
@@ -21,18 +22,22 @@ def measure(base_url, key, model, prompt, max_tokens, request_timeout=180, captu
     first = None
     usage = None
     done = False
-    text = ''
+    parts = []
+    text_chars = 0
+    previous = max_gap = None
     finish_reason = None
     started_at = time.time()
     with session, session.post(base_url + '/chat/completions',json={
         'model':model,'messages':messages if messages is not None else [{'role':'user','content':prompt}],
         'temperature':temperature,
         'max_tokens':max_tokens,'stream':True,'stream_options':{'include_usage':True}},
-        stream=True,timeout=(10,request_timeout)) as response:
+        stream=True,timeout=(10,request_timeout),allow_redirects=False) as response:
         response.raise_for_status()
         deployment = response.headers.get('X-Spark-Deployment')
         context_headers = {k: v for k, v in response.headers.items() if k.lower().startswith('x-context-')}
         for line in response.iter_lines(chunk_size=1,decode_unicode=True):
+            if deadline_s is not None and time.monotonic() - started > deadline_s:
+                raise requests.Timeout('stream exceeded request deadline')
             if not line.startswith('data:'): continue
             body = line[5:].strip()
             if body == '[DONE]':
@@ -49,8 +54,15 @@ def measure(base_url, key, model, prompt, max_tokens, request_timeout=180, captu
                     raise RuntimeError('text benchmark requires thinking disabled; reasoning tokens have different timing')
                 content = delta.get('content')
                 if content:
-                    if first is None: first = time.monotonic()
-                    text += content
+                    now = time.monotonic()
+                    if first is None:
+                        first = now
+                    else:
+                        max_gap = max(max_gap or 0, now - previous)
+                    previous = now
+                    text_chars += len(content)
+                    if capture_text:
+                        parts.append(content)
     elapsed = time.monotonic()-started
     if not done or first is None or not usage or usage.get('completion_tokens',0)<2:
         raise RuntimeError('benchmark requires complete text SSE and actual token usage')
@@ -59,11 +71,11 @@ def measure(base_url, key, model, prompt, max_tokens, request_timeout=180, captu
     generated = usage['completion_tokens']
     result = {'ttft_s':first-started,'elapsed_s':elapsed,'prompt_tokens':usage['prompt_tokens'],
         'completion_tokens':generated,'decode_tokens_per_second':(generated-1)/(elapsed-(first-started)),
-        'text_chars':len(text), 'deployment_digest':deployment,
+        'text_chars':text_chars, 'max_chunk_gap_s':max_gap, 'deployment_digest':deployment,
         'context_headers': context_headers,
         'started_at':started_at, 'finish_reason':finish_reason,
         'cached_prompt_tokens':(usage.get('prompt_tokens_details') or {}).get('cached_tokens')}
-    if capture_text: result['text'] = text
+    if capture_text: result['text'] = ''.join(parts)
     return result
 
 
@@ -77,7 +89,12 @@ def summarize(records, elapsed):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ['experiment']:
+        from spark_experiment import run
+        return run(sys.argv[2:], measure, summarize)
+
+    parser = argparse.ArgumentParser(description=__doc__,
+        epilog='For offline plans and multi-session sweeps, use: %(prog)s experiment --help')
     parser.add_argument('--base-url',required=True)
     parser.add_argument('--key-file',type=Path)
     parser.add_argument('--model',required=True)
@@ -110,4 +127,4 @@ def main():
         print(json.dumps({k:v for k,v in level.items() if k!='records'}),flush=True)
 
 
-if __name__=='__main__':main()
+if __name__=='__main__': sys.exit(main())
