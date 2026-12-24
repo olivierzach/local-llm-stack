@@ -85,7 +85,8 @@ def prefix_metrics(session, base):
     r.raise_for_status()
     result = {}
     for line in r.text.splitlines():
-        if line.startswith(('vllm:prefix_cache_queries_total', 'vllm:prefix_cache_hits_total')):
+        if line.startswith(('vllm:prefix_cache_queries_total', 'vllm:prefix_cache_hits_total',
+                            'tensorfold:prefix_cache_queries_total', 'tensorfold:prefix_cache_hits_total')):
             name = line.split('{', 1)[0].split()[0]
             result[name] = result.get(name, 0) + float(line.rsplit(None, 1)[1])
     return result
@@ -126,7 +127,8 @@ def main():
     def count(text):
         r = session.post(base.removesuffix('/v1') + '/tokenize', json={
             'model': model, 'messages': [{'role': 'user', 'content': text}],
-            'add_generation_prompt': True}, timeout=180)
+            'add_generation_prompt': True,
+            **({'return_tokens': False} if plan['recipe']['kind'] == 'tensorfold' else {})}, timeout=180)
         r.raise_for_status()
         return r.json()['count']
 
@@ -157,7 +159,8 @@ def main():
             print(json.dumps({k: v for k, v in record.items() if k != 'text'}), flush=True)
             if not correct or not record['tokenizer_usage_match'] or record['finish_reason'] != 'stop':
                 raise RuntimeError('long-context retrieval, token accounting, or completion check failed')
-        result['prefix_reuse_observed'] = result['runs'][1]['prefix_metric_deltas'].get('vllm:prefix_cache_hits_total', 0) > 0
+        counter = plan['recipe']['kind'] + ':prefix_cache_hits_total'
+        result['prefix_reuse_observed'] = result['runs'][1]['prefix_metric_deltas'].get(counter, 0) > 0
         if not result['prefix_reuse_observed']: raise RuntimeError('repeated-prefix cache hit was not observed')
         if args.measure_decode:
             instruction = 'Return only a JSON object with keys alpha, beta, gamma and their exact verification codes.'

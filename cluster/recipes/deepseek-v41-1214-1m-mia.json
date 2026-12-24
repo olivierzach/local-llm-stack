@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "kind": "tensorfold",
+  "alias": "local-deepseek-v4-1-flash-1214-mia",
+  "model": "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw",
+  "revision": "d6b31baf100cc5952ca854a1111f7bbf0bf7545f",
+  "image": "local/mia-1214:f8a363081c04-897e43e074e2",
+  "parallelism": ["tensor"],
+  "min_available_mib": 112640,
+  "context_tokens": 1048576,
+  "max_output_tokens": 32768,
+  "max_num_seqs": 2,
+  "capabilities": {"text": true, "vision": true, "tools": true, "streaming": true},
+  "default_chat_template_kwargs": {"thinking": false, "reasoning_effort": "high"},
+  "tensorfold": {
+    "source_revision": "f8a363081c04248f061b7432c17afa0036156c00",
+    "engram_packer": "sha256:d55fca806152d4a3f33058bbfdb65e149c30b0673ddf434a87ff777e566c4836",
+    "engine_revision": "83b5b7f186570f74066f31454b43f499d54a8628",
+    "overlay_sha256": "897e43e074e25e56679a6554729275aee814a758b208dffce7586179f9ce7936",
+    "engram_revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+    "pool_tokens": 1048576,
+    "vision_port": 18950
+  },
+  "validation": "Mia 1214 EXL3 mul1 TP2 candidate. Shared FP8 pool, DSpark width 5, copy drafting, FP8 prefill, dual-rail RoCE. Requires exact two-role acceptance before publication."
+}

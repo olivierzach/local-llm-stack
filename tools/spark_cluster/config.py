@@ -83,7 +83,20 @@ def validate_inventory(inv):
             interfaces.add(rail["interface"])
 
 
+def is_deepseek(recipe):
+    return 'deepseek_v4' in recipe or recipe.get('kind') == 'tensorfold'
+
+
+def deepseek_concurrency(recipe):
+    if is_deepseek(recipe) and recipe['max_num_seqs'] > 1:
+        return sorted({1, 2, recipe['max_num_seqs']})
+    return []
+
+
 def validate_recipe(r):
+    if isinstance(r, dict) and r.get("kind") == "tensorfold":
+        from .tensorfold import validate
+        return validate(r)
     fields(r, ("version", "kind", "image", "model", "revision", "alias", "context_tokens",
                "max_output_tokens", "capabilities", "dtype", "gpu_memory_utilization",
                "min_available_mib", "max_num_seqs", "extra_args", "parallelism", "validation"),
@@ -332,6 +345,10 @@ def plan(inv, recipe, deployment):
     owner = deployment["name"] + "-" + digest[:12]
     result = {"version": 1, "owner": owner, "digest": digest, **identity, "compose": {}}
     for node_id, node in identity["nodes"].items():
+        if recipe["kind"] == "tensorfold":
+            from .tensorfold import compose
+            result["compose"][node_id] = compose(result, node_id)
+            continue
         ip = node["fabric"][0]["ip"]
         model_path = "/cache/hub/models--" + recipe["model"].replace("/", "--") + "/snapshots/" + recipe["revision"]
         cmd = ["-m", "vllm.entrypoints.openai.api_server", "--model", model_path,
@@ -532,6 +549,10 @@ def validate_saved_plan(p):
     require(set(p["compose"]) == set(p["nodes"]) == set(p["deployment"]["nodes"]),
             "saved plan node membership mismatch")
     require(p["deployment"]["coordinator"] in p["nodes"], "invalid saved coordinator")
+    if p["recipe"]["kind"] == "tensorfold":
+        expected = plan({"nodes": p["nodes"]}, p["recipe"], p["deployment"])
+        require(p == expected, "TensorFold saved plan differs from the pinned rank and sidecar definitions")
+        return
     for compose in p["compose"].values():
         require(compose["name"] == "spark-" + p["owner"] and set(compose["services"]) == {"worker"},
                 "saved Compose ownership mismatch")

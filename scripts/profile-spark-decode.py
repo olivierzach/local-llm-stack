@@ -40,7 +40,7 @@ CASES = {
 def counters(text):
     result = {}
     for line in text.splitlines():
-        if not line.startswith('vllm:spec_decode_'): continue
+        if not line.startswith(('vllm:spec_decode_', 'tensorfold:spec_decode_')): continue
         name = line.split('{', 1)[0].split()[0]
         if not name.endswith('_total'): continue
         result[name] = result.get(name, 0) + float(line.rsplit(None, 1)[1])
@@ -86,8 +86,9 @@ def main():
             print(json.dumps({k: v for k, v in record.items() if k != 'text'}), flush=True)
             if record['finish_reason'] not in ('stop', 'length') or record['completion_tokens'] < 256:
                 raise RuntimeError('abnormal completion or answer too short for long-answer measurement')
-        if plan['recipe'].get('speculative_config'):
-            accepted = sum(r['speculative_counter_deltas'].get('vllm:spec_decode_num_accepted_tokens_total', 0)
+        if plan['recipe'].get('speculative_config') or plan['recipe']['kind'] == 'tensorfold':
+            counter = plan['recipe']['kind'] + ':spec_decode_num_accepted_tokens_total'
+            accepted = sum(r['speculative_counter_deltas'].get(counter, 0)
                            for r in result['records'])
             if accepted <= 0: raise RuntimeError('no accepted speculative tokens observed')
         result['complete'] = True

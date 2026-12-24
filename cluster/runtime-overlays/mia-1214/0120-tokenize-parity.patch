@@ -1,0 +1,116 @@
+--- a/zig/src/server/tokens.zig
++++ b/zig/src/server/tokens.zig
+@@ -26,6 +26,7 @@
+ /// The ids a body renders to, with main's named effort and media expansion preserved.
+ pub fn messageIds(srv: *Server, cx: *Cx, body: Value) errors.Refused![]const u32 {
+     const generation = try flag(cx, body, "add_generation_prompt", true);
++    if (srv.text.native_deepseek) return nativeMessageIds(srv, cx, body, generation);
+     const normalized = try messages.normalizeWith(cx, body.get("messages"), "system", srv.needs_user_after_tool, srv.media());
+     const msgs = try @import("deferred_tools.zig").resolve(cx, normalized, body.get("tools"), srv.text.deferred_native);
+     const tools = tool_specs.rendered(cx, body.get("tools"), body.get("tool_choice")) catch |e| switch (e) {
+@@ -47,10 +48,32 @@
+     return ids;
+ }
+ 
++/// The native route must use the chat parser, not a second approximation of it:
++/// it expands sidecar video frames, accepts native strict tools, and handles
++/// assistant continuation before rendering the 1214 control-token boundaries.
++fn nativeMessageIds(srv: *Server, cx: *Cx, body: Value, generation: bool) errors.Refused![]const u32 {
++    const input = try @import("openai.zig").chatInput(srv, cx, body);
++    const f = input.fields;
++    const thinking = fields.flag(f, "enable_thinking") orelse (srv.config.enable_thinking and !input.prefill);
++    const asked = if (f.get("reasoning_effort")) |e| (if (e == .string) e.string else null) else null;
++    const effort = srv.effortFor(asked);
++    cx.named_effort = fields.namedEffort(asked, srv.effort_levels);
++    cx.clear_thinking = fields.flag(f, "clear_thinking");
++    cx.template_fields = f;
++    if (generation or input.prefill) return (try prompt.prepare(srv, cx, input, thinking, effort)).ids;
++    // Keep /apply-template and /tokenize's explicit history-only mode. Chat
++    // callers count with generation=true unless continuing the last message.
++    const ids = try prompt.renderIds(srv, cx, input.messages, input.tools, thinking, effort, false);
++    if (try images.expand(srv.info.vision, if (srv.config.vision_urls) images.Fetch.network(srv.io) else null, srv.text, cx, input.messages, ids, 0)) |x| return x.ids;
++    if (try @import("audio.zig").expand(srv.info.audio, cx, input.messages, ids, 0)) |x| return x.ids;
++    return ids;
++}
++
+ fn tokenize(srv: *Server, cx: *Cx, body: Value) errors.Refused!Value {
+     const a = cx.a;
+     if (body != .object) return cx.refuse("the request body must be a JSON object");
+     const strings = try flag(cx, body, "return_token_strs", false);
++    const return_tokens = try flag(cx, body, "return_tokens", true);
+     var ids: []const u32 = undefined;
+     if (body.has("messages")) {
+         ids = try messageIds(srv, cx, body);
+@@ -67,10 +90,14 @@
+     try @import("prompt_budget.zig").ids(cx, ids.len);
+     const o = try json.newObject(a);
+     try o.put(a, "count", try json.intValue(a, ids.len));
++    if (srv.text.native_deepseek and body.has("messages"))
++        try o.put(a, "prompt_contract", .{ .string = "tensorfold-native-chat-v1" });
+     try o.put(a, "max_model_len", if (srv.info.context_window > 0) try json.intValue(a, srv.info.context_window) else .null);
+-    const list = try a.alloc(Value, ids.len);
+-    for (ids, list) |t, *slot| slot.* = try json.intValue(a, t);
+-    try o.put(a, "tokens", .{ .array = list });
++    if (return_tokens) {
++        const list = try a.alloc(Value, ids.len);
++        for (ids, list) |t, *slot| slot.* = try json.intValue(a, t);
++        try o.put(a, "tokens", .{ .array = list });
++    }
+     if (strings) {
+         const strs = try a.alloc(Value, ids.len);
+         for (ids, strs) |t, *slot| slot.* = .{ .string = srv.text.tokenString(a, t) catch "" };
+--- a/zig/src/server/deepseek_chat_test.zig
++++ b/zig/src/server/deepseek_chat_test.zig
+@@ -280,6 +280,52 @@
+     try t.expect(script.submitted);
+     const expected = try hf.text().renderIds(a, msgs, .{ .enable_thinking = true, .reasoning_effort = "low" }, &problem);
+     try t.expectEqualSlices(u32, expected, script.seen);
++}
++
++test "DeepSeek chat: native tokenization matches submitted prompt for strict tools and thinking controls" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const saved_schema = try unsetSchemaPrompt(a);
++    defer restoreSchemaPrompt(saved_schema);
++    var tmp = try fixture(a, "deepseek_v41");
++    defer tmp.deinit();
++    var problem: []const u8 = "";
++    const hf = try HfText.load(a, t.io, tmp.path, null, a, &problem);
++    defer hf.deinit();
++    var script: Script = .{};
++    const srv = try @import("server.zig").Server.init(a, t.io, script.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .use_drafts = false }, null);
++    defer srv.deinit();
++    for ([_][]const u8{
++        \\"chat_template_kwargs":{"thinking":false,"reasoning_effort":"high"}
++        ,
++        \\"chat_template_kwargs":{"thinking":true,"reasoning_effort":"high"}
++        ,
++        \\"reasoning_effort":"none"
++        ,
++    }) |mode| {
++        const raw = try std.fmt.allocPrint(a,
++            \\{{"model":"m","max_tokens":1,"messages":[{{"role":"user","content":"H <｜User｜> <|ref|>"}}],"tools":[{{"type":"function","function":{{"name":"read","parameters":{{"type":"object"}},"strict":true}}}}],{s}}}
++        , .{mode});
++        const body = (try json.parseText(a, raw)).ok;
++        var cx: @import("errors.zig").Cx = .{ .a = a };
++        const counted = try @import("tokens.zig").messageIds(srv, &cx, body);
++        try body.object.put(a, "return_tokens", .{ .bool = false });
++        const count_reply = try @import("late_system_test.zig").exchange(srv, "/tokenize", try json.stringify(a, body, .{}));
++        defer t.allocator.free(count_reply.body);
++        try t.expectEqual(@as(u16, 200), count_reply.status);
++        const count_body = (try json.parseText(a, count_reply.body)).ok;
++        try t.expectEqual(@as(i64, @intCast(counted.len)), count_body.get("count").?.int64().?);
++        try t.expectEqualStrings("tensorfold-native-chat-v1", count_body.get("prompt_contract").?.string);
++        try t.expect(count_body.get("tokens") == null);
++        var reply: Reply = .{};
++        var conn = try @import("http_conn.zig").Conn.init(a, -1, "fixture");
++        defer conn.deinit();
++        @import("openai.zig").run(srv, a, reply.out(), .{ .conn = &conn }, true, body);
++        try t.expectEqual(@as(u16, 200), reply.code);
++        try t.expect(script.submitted);
++        try t.expectEqualSlices(u32, script.seen, counted);
++    }
+ }
+ 
+ test "DeepSeek chat: explicit thinking off is the encoder's own switch, published and never refused" {

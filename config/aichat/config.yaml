@@ -22,3 +22,8 @@ clients:
         supports_vision: true
       - name: local-deepseek-v4-flash
         max_input_tokens: 65536
+      - name: local-deepseek-v4-1-flash-1214-mia
+        max_input_tokens: 1048576
+        max_output_tokens: 32768
+        supports_vision: true
+        supports_function_calling: true

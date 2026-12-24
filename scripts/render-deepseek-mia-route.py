@@ -11,13 +11,14 @@ from spark_cluster.clients import profiles
 from spark_cluster.config import load, plan
 from spark_cluster.gateway import from_plans, read, upsert_routes
 
-ALIAS = 'local-deepseek-v4-flash-mia'
+ALIASES = {'512k': 'local-deepseek-v4-flash-mia', '1214': 'local-deepseek-v4-1-flash-1214-mia'}
 
 
-def render(coordinator, registry_path=None):
-    deployment = ROOT / 'cluster/deployments' / f'deepseek-tp2-mia-512k-{coordinator}.json'
+def render(coordinator, registry_path=None, version='512k'):
+    alias = ALIASES[version]
+    deployment = ROOT / 'cluster/deployments' / f'deepseek-tp2-mia-{version}-{coordinator}.json'
     saved = plan(*load(ROOT, ROOT / 'cluster/inventory.json', deployment))
-    if saved['recipe']['alias'] != ALIAS:
+    if saved['recipe']['alias'] != alias:
         raise RuntimeError('Mia deployment does not expose its own alias')
     route = from_plans([saved])
     merged = None
@@ -30,19 +31,20 @@ def render(coordinator, registry_path=None):
             raise RuntimeError('source registry was modified')
         source_unchanged = True
         for alias, existing in read(source)['routes'].items():
-            if alias != ALIAS and merged['routes'][alias] != existing:
+            if alias != saved['recipe']['alias'] and merged['routes'][alias] != existing:
                 raise RuntimeError('unrelated route changed')
     return {
         'plan': saved,
         'route': route,
         'merged': merged,
         'profiles': profiles(merged or route, coordinator, 4110),
+        'legacy_profiles': profiles(merged or route, 'context-guard', 4010),
         'report': {
-            'alias': ALIAS,
+            'alias': saved['recipe']['alias'],
             'coordinator': coordinator,
             'deployment_digest': saved['digest'],
             'base_url': saved['endpoint']['base_url'],
-            'model_root': route['routes'][ALIAS]['model_root'],
+            'model_root': route['routes'][saved['recipe']['alias']]['model_root'],
             'published': False,
             'models_started': False,
             'services_restarted': False,
@@ -56,17 +58,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--coordinator', required=True, choices=('66f1', 'e8f1'))
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--version', choices=tuple(ALIASES), default='512k')
     parser.add_argument('--registry', type=Path, help='read-only registry to merge in the preview')
     args = parser.parse_args()
     output = args.output.expanduser().resolve()
     if output.exists():
         parser.error('use a fresh output directory')
-    rendered = render(args.coordinator, args.registry)
+    rendered = render(args.coordinator, args.registry, args.version)
     output.mkdir(parents=True, exist_ok=False, mode=0o700)
     for name, value in (
             ('plan.json', rendered['plan']),
             ('route.json', rendered['route']),
             ('profiles.json', rendered['profiles']),
+            ('profiles-4010.json', rendered['legacy_profiles']),
             ('render.json', rendered['report'])):
         (output / name).write_text(json.dumps(value, indent=2) + '\n')
     if rendered['merged'] is not None:

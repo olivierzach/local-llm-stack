@@ -38,7 +38,7 @@ def validate_registry(registry):
         name(alias)
         fields(r, ("base_url", "upstream_model", "context_tokens", "max_output_tokens", "capabilities"),
                ("tokenizer_base_url", "health_url", "upstream_key_env", "deployment_digest", "model_root", "replicas",
-                "request_timeout_s", "tokenizer_timeout_s"))
+                "request_timeout_s", "tokenizer_timeout_s", "backend", "default_chat_template_kwargs"))
         endpoints = [r]
         if 'replicas' in r:
             require(isinstance(r['replicas'],list) and 2 <= len(r['replicas']) <= 32,'replicas must contain 2..32 endpoints')
@@ -58,6 +58,17 @@ def validate_registry(registry):
                 require(u.scheme in ("http", "https") and u.hostname and not u.username and
                         not u.password and not u.query and not u.fragment, "invalid registry URL")
             require(endpoint["base_url"].endswith("/v1"), "base_url must end with /v1")
+        if 'backend' in r:
+            require(r['backend'] == 'tensorfold', 'unsupported native backend')
+            require(r.get('model_root') == '/model' and
+                    r.get('tokenizer_base_url') == r['base_url'].removesuffix('/v1') and
+                    r.get('health_url') == r['base_url'].removesuffix('/v1') + '/health',
+                    'TensorFold requires native health and prompt tokenization on the model endpoint')
+        if 'default_chat_template_kwargs' in r:
+            defaults = r['default_chat_template_kwargs']
+            fields(defaults, ('thinking', 'reasoning_effort'))
+            require(type(defaults['thinking']) is bool and defaults['reasoning_effort'] == 'high',
+                    'invalid native thinking defaults')
         if 'model_root' in r: absolute(r['model_root'])
         require(isinstance(r["upstream_model"], str) and r["upstream_model"], "upstream model required")
         integer(r["context_tokens"], 256, 2097152)
@@ -93,6 +104,9 @@ def from_plans(plans, replicas=False):
                 "context_tokens": e["context_tokens"], "max_output_tokens": e["max_output_tokens"],
                 "capabilities": e["capabilities"],
                 "model_root":"/cache/hub/models--"+p['recipe']['model'].replace('/','--')+'/snapshots/'+p['recipe']['revision']}
+            if p['recipe']['kind'] == 'tensorfold':
+                routes[alias].update(backend='tensorfold', model_root='/model',
+                    default_chat_template_kwargs=p['recipe']['default_chat_template_kwargs'])
             if e['context_tokens'] > 65536:
                 # Long prefill can exceed the legacy 180-second read timeout.
                 # Bind these bounds to the route snapshot, not every model.
@@ -155,8 +169,12 @@ def live(route):
             with requests.get(route['base_url']+'/models',timeout=2) as response:
                 response.raise_for_status()
                 models=response.json()['data']
-            return isinstance(models,list) and any(isinstance(m,dict) and m.get('id') == route['upstream_model'] and m.get('root') == route['model_root'] and
-                       m.get('max_model_len') == route['context_tokens'] for m in models)
+            return isinstance(models, list) and any(
+                isinstance(m, dict) and m.get('id') == route['upstream_model'] and
+                m.get('max_model_len') == route['context_tokens'] and
+                (m.get('owned_by') == 'tensorfold' if route.get('backend') == 'tensorfold'
+                 else m.get('root') == route['model_root'])
+                for m in models)
         return True
     except (requests.RequestException,ValueError,KeyError,TypeError):
         return False
@@ -328,7 +346,8 @@ class GatewayHandler(guard.ContextGuardHandler):
             self.write_json(400, {"error": {"message": "messages must be a list of objects"}})
             return
         image_input = any(isinstance(m.get("content"), list) and any(
-            isinstance(part, dict) and part.get("type") in ("image_url", "input_image") for part in m["content"])
+            isinstance(part, dict) and part.get("type") in (
+                "image", "image_url", "input_image", "video", "video_url", "input_video") for part in m["content"])
             for m in messages)
         if image_input and not caps["vision"]:
             self.write_json(400, {"error": {"message": "This deployment does not support vision"}})
@@ -360,6 +379,8 @@ class GatewayHandler(guard.ContextGuardHandler):
                     self.server.config.request_timeout_for(route['upstream_model']))},
             tokenizer_timeout_s=route.get('tokenizer_timeout_s', self.server.config.tokenizer_timeout_s),
             tokenizer_models={alias: route["upstream_model"]},
+            tokenizer_required_models={alias} if route.get('backend') == 'tensorfold' else set(),
+            model_template_defaults={alias: route.get('default_chat_template_kwargs', {})},
             tokenizer_base_urls={alias: route["tokenizer_base_url"]} if route.get("tokenizer_base_url") else {})
         try:
             super().do_POST()
@@ -380,6 +401,14 @@ class GatewayHandler(guard.ContextGuardHandler):
                     result[key] = min(result[key], self._route["max_output_tokens"])
         return result
 
+    def emergency_fit_payload(self, payload, limit, reserved_output):
+        if getattr(self, '_route', {}).get('backend') == 'tensorfold':
+            # Never turn media into JSON text, drop tool schemas/results, or
+            # change thinking mid-turn to squeeze a native prompt into context.
+            # Preserve the current turn and return a guarded 422 if it cannot fit.
+            return self.sanitize_max_tokens(payload)
+        return super().emergency_fit_payload(payload, limit, reserved_output)
+
     def post_upstream(self, headers, payload):
         wire = dict(payload)
         wire["model"] = self._route["upstream_model"]
@@ -387,12 +416,15 @@ class GatewayHandler(guard.ContextGuardHandler):
 
     def summarize_messages(self, messages, *, model, headers):
         transcript = guard.transcript_from_messages(messages, self.config.compact_source_chars)
-        payload = {"model": self._route["upstream_model"], "messages": [
+        payload = {"model": model, "messages": [
             {"role": "system", "content": "Summarize this conversation to continue it. Preserve goals, decisions, constraints, file paths and unresolved tasks. Do not invent facts."},
             {"role": "user", "content": transcript}], "temperature": 0,
             "max_tokens": min(self.config.summary_tokens, self._route["max_output_tokens"]), "stream": False}
+        payload = self.apply_model_defaults(payload)
+        payload['model'] = self._route['upstream_model']
         try:
-            r = requests.post(self.upstream_base_chat_url(), headers=headers, json=payload, timeout=self.config.timeout_s)
+            r = requests.post(self.upstream_base_chat_url(), headers=headers, json=payload,
+                              timeout=self.config.request_timeout_for(payload['model']))
             try:
                 r.raise_for_status()
                 summary = guard.extract_response_text(r.json()).strip()
@@ -409,7 +441,8 @@ def serve(registry_path, host, port, key):
     validate_registry(read(registry_path))
     args = guard.parser().parse_args([])
     cfg = guard.build_config(args)
-    required = {'tokenizer_models', 'tokenizer_base_urls', 'model_timeouts'}
+    required = {'tokenizer_models', 'tokenizer_base_urls', 'model_timeouts',
+                'tokenizer_required_models', 'model_template_defaults'}
     require(required <= set(cfg.__dataclass_fields__),
             'Gateway requires a matching context-guard-proxy.py dependency; refresh both files')
     cfg.headroom_tokens = 512
