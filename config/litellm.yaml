@@ -131,6 +131,30 @@ model_list:
       input_cost_per_token: 0
       output_cost_per_token: 0
 
+  - model_name: local-inkling-2-mini
+    litellm_params:
+      model: openai/local-inkling-2-mini
+      api_base: http://10.10.20.1:8125/v1
+      api_key: none
+      timeout: 600
+      stream_timeout: 600
+    model_info:
+      mode: chat
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+
+  - model_name: local-inkling-2-mini
+    litellm_params:
+      model: openai/local-inkling-2-mini
+      api_base: http://10.10.20.2:8125/v1
+      api_key: none
+      timeout: 600
+      stream_timeout: 600
+    model_info:
+      mode: chat
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+
 router_settings:
   routing_strategy: least-busy
   num_retries: 1
