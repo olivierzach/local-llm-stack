@@ -11,7 +11,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from spark_cluster.cli import remote  # noqa: E402
+from spark_cluster.cli import NODE_SOURCE, remote  # noqa: E402
 from spark_cluster.config import load, plan, require  # noqa: E402
 from spark_cluster.tensorfold import settings  # noqa: E402
 
@@ -47,13 +47,12 @@ def main():
                    source['ssh'], shlex.join(command)]
     request = dict(phase=args.phase, plan=p, settings=settings(p['recipe']), lease=lease)
     if args.phase == 'aot':
-        result = remote(source, dict(lease, action='reserve-workload'))
-        require(not result['existing'], 'AOT lease already exists; inspect the previous attempt first')
-    # A lost SSH reply does not prove compilation stopped. Leave the lease for
-    # explicit recovery on failure rather than admitting a competing project.
-    subprocess.run(command, input=json.dumps(request), text=True, check=True)
-    if args.phase == 'aot':
-        print(remote(source, dict(lease, action='release-workload')))
+        # Acquire and release on the staging host, not across two SSH round trips.
+        request['controller'] = NODE_SOURCE.read_text()
+    result = subprocess.run(command, input=json.dumps(request), text=True)
+    if result.returncode:
+        # The SSH command contains the complete helper, not an error message.
+        sys.exit(f'asset helper exited with status {result.returncode}')
 
 
 if __name__ == '__main__':
