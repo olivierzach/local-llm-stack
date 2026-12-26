@@ -14,6 +14,11 @@ split to `live_mini.py` for CodeNeedle decode on the mini. Neither Spark decodes
 The original TP1 producer remains unchanged. No measured TP2 correctness,
 performance, quality or successful hardware run is claimed by this recipe.
 
+**Planning is offline. Execution is not.** `scripts/spark-mini-tp2` manages
+workload leases, not a Spark Queue job, service outage or Mini GPU reservation.
+It does not implement an end-to-end coordinator. Do not submit its individual
+subcommands as jobs or run the lab's two terminals alongside a queued job.
+
 **Profiling the inter-Spark link is a different recipe.** The [16k prefill profiling runbook](https://github.com/olivierzach/disagg-lab/blob/experiment/spark-prefill-mini-decode/experiments/mini/profile-reproduction.md) compares one Spark with TP2 on verified Socket and host-staged RoCE transports. It retains KV on the Sparks and needs no Metal/LAN handoff, mini model, or speech outage. Use the profile recipe's own saved plan and rank-specific reservations, not `spark-mini-tp2`'s. It does not register a model or change Context Guard. Follow the same owner-scoped DeepSeek drain, restore and end-to-end client acceptance rules below.
 
 ## CPU-only validation and planning
@@ -47,36 +52,101 @@ Do not publish runtime plans/receipts, host state, or private logs with the reci
 
 ## Exclusive window: both Sparks AND mini
 
-**This collides with production DeepSeek TP2 on both Sparks and with production
-Qwen on the mini. It is not a side-by-side deployment.** Before any admission:
+Both Sparks are needed for prefill. The Mini needs exclusive Metal access for
+decode. This conflicts with DeepSeek TP2 and the production Mini Qwen worker.
 
-1. Obtain an explicit bounded maintenance window for all three GPUs. Record a UTC
-   deadline, current workload owners, exact production saved plans, source revisions,
-   deployment/recipe inputs, service states, and restore commands privately.
-2. Drain clients/new work without editing aliases, model settings, routing registries,
-   OMP roles, or the production default. Expect a temporary unavailable route rather
-   than substituting the experimental producer. Arrange an operator to restore even
-   if the controller terminal/SSH disappears. A deadline is not automatic restoration.
-3. Save the current **actual** DeepSeek plan and exact source/config inputs needed to
-   recreate it. Do not substitute a historical/default profile. Use
-   `scripts/sparkctl status --saved-plan "$PRODUCTION_PLAN"` and, only in the approved
-   window, `scripts/sparkctl down --saved-plan "$PRODUCTION_PLAN"`. Stop other GPU
-   workloads only through their owners (including speech if active); never kill
-   unidentified processes or delete reservation files.
-4. On the mini, drain and stop the existing `local.llm-stack.qwen-mini` worker through
-   its recorded launchd management procedure; retain its plist and prior state for
-   restart. Confirm its process actually exited and no other Metal job is running.
-   The Spark controller cannot reserve the mini: this is a separately coordinated
-   exclusive mini window, not a fabricated third GPU lease. Leave its tunnel and
-   all production route/configuration files unchanged.
-5. Run `python3 scripts/sparkctl doctor` to inspect both Sparks. Resolve existing
-   owners/research windows through their owning projects. Never weaken admission
-   or claim that an idle-looking GPU overrides another owner's lease.
+### Submit once through Spark Queue
+
+For agent work, follow the station's `spark-queue/AGENTS.md` and
+`spark-queue/MAINTENANCE.md`. Check access, live work and duplicates first:
+
+```bash
+sparkq whoami
+sparkq status
+sparkq jobs
+```
+
+Use **one** reviewed Mini coordinator that drives the whole experiment,
+including paired admission, joining the remote workers and releasing both
+leases on failure. Neither `live_mini.py` nor `tp_pair.py` alone does this.
+If that coordinator, authorized staging or the separate Mini window is
+missing, stop at planning. Do not substitute direct SSH or a dummy job.
+
+From the trusted Mini project checkout, use this Bash submission form only
+with the reviewed command and its literal arguments in the `coordinator`
+array. Set a stable `KEY` per run, per-Spark CPU and memory budgets and a
+runtime covering setup, execution and cleanup. Use the project-relative
+`RUN` from planning. Do not put credentials in the arguments.
+
+```bash
+: "${KEY:?}" "${CPUS:?}" "${MEMORY_MIB:?}" "${SECONDS_LIMIT:?}" "${RUN:?}"
+: "${coordinator[0]:?reviewed coordinator required}"
+sparkq run --key "$KEY" --name qwen-tp2-mini --nodes both --gpu \
+  --cpus "$CPUS" --memory-mib "$MEMORY_MIB" --seconds "$SECONDS_LIMIT" \
+  --input "$RUN/plan.json" --input "$RUN/rank0.json" --input "$RUN/rank1.json" \
+  -- "${coordinator[@]}"
+```
+
+Without `--image` the coordinator runs **once on the Mini**. The inputs are
+readiness checks, not lease grants or a substitute for validating the saved
+plan. Record the returned ID; use `sparkq show "$ID"` and `sparkq wait "$ID"`.
+A pending job or a wait timeout is not permission to start another copy.
+
+- **Normal mode above:** the queue drains, stops and restores the protected
+  DeepSeek and speech services. The coordinator must not run a second service
+  controller. The operator must separately arrange the Mini worker outage,
+  verify Metal is free and restore its prior state. Leave its tunnel intact.
+- **Delegated maintenance only:** add `--maintenance` before `--` only for an
+  existing coordinator that owns the entire saved-plan stop and restore cycle
+  and budgets time for both. Require a signed `service_manager: coordinator`
+  window. The queue still captures the baseline, pauses the guard, checks
+  traffic and verifies handback. This recipe does not supply such a coordinator.
+
+Ordinary job approval does **not** authorize downtime. Require the operator's
+signed exclusive two-node window and a separate Mini agreement. Fence new
+requests at clients and schedules, including speech and direct backend callers,
+until verified restoration. An idle sample is not a fence. Record the deadline,
+rollback owner, service states and private recovery evidence before stopping
+anything. Do not change aliases, credentials, routes or the production default.
+
+### Service owner preflight
+
+The following lifecycle checks belong to the designated service manager,
+**not** a second set of commands to run beside the queue. For owner-managed
+maintenance outside the queue, follow the same checks under explicit authority.
+
+1. Use a clean, approved controller release and the current **Mia 1214**
+   [recovery procedure](RELOCATION_RECOVERY.md#mini-boot-coordinator-1214-only),
+   not the historical 512K instructions. Save the actual production plan,
+   deployment, recipe override if any, controller revision, gateway route
+   hashes, worker and vision identities, speech and Mini worker states.
+   Render to a fresh path and compare the complete plan with `$PRODUCTION_PLAN`
+   **before** downtime. Do not proceed on a mismatch.
+2. Check `scripts/sparkctl status --saved-plan "$PRODUCTION_PLAN"` and
+   `scripts/deepseek-boot-guard.py status` with the approved Python environment.
+   Require healthy matching owners on both hosts, no guard attempt in progress,
+   and enough time to restore. Record whether the guard was armed. Outside
+   queue management, run `scripts/deepseek-boot-guard.py pause` and confirm
+   `armed: false` before stopping services. Pause persists across reboots.
+3. Recheck traffic after pausing. If the drain fails, abort before teardown
+   and restore the guard's original state. Only the designated manager may
+   stop the exact deployment with `scripts/sparkctl down --saved-plan
+   "$PRODUCTION_PLAN"` and handle authorized speech units. Resolve unknown
+   owners or active research windows through their operators. Never evict them.
+4. Before the experiment, the Mini owner drains the production Qwen worker,
+   stops it through its existing launchd procedure if running, and confirms
+   that it exited and Metal is free. Preserve its plist, tunnel and routes.
 
 ## Real paired admission, then launch
 
-Run as the same inventoried Unix account used by the rank processes. Reservations
-are per Unix user; unrelated accounts/unmanaged tools do not participate.
+These are steps **inside the approved allocation** for the coordinator or
+authorized owner. Run as the inventoried rank account. Before reserving,
+verify the approved staged lab revision, pinned BF16 snapshot and fixtures
+on each host. Rank 0 needs `$RUN/rank0.json` and rank 1 needs `$RUN/rank1.json`
+as `<DEDICATED_RELEASE>/admission-request.json`. The Mini needs both originals.
+Confirm production has drained and `scripts/sparkctl doctor` reports no
+conflicting owners. A queue allocation does not replace the two controller
+leases; those leases do not reserve Metal.
 
 ```bash
 python3 scripts/spark-mini-tp2 reserve --saved-plan "$RUN/plan.json"
@@ -94,17 +164,10 @@ reservations match owner/digest and `phase=workload`.
 Paired acquisition is sequential, not atomic. If rank1 refuses or a reply is lost,
 **do not launch either rank**. The helper deliberately retains possible rank0/rank1
 leases rather than guessing whether a process launched. Inspect with the saved plan,
-resolve the cause, then retry the same admission or follow explicit cleanup below.
-Never create a new owner to bypass an ambiguous admission.
-
-Stage the same committed dedicated lab release/dependencies and pinned BF16 snapshot
-on each host as specified by the lab runbook. Copy `$RUN/rank0.json` to rank0's
-`<DEDICATED_RELEASE>/admission-request.json`, and rank1's corresponding file to rank1.
-Give the mini both original files. The producer must verify the **real local**
-`~/.local/state/local-llm-cluster/gpu.json` against its request before CUDA work;
-passing a request file alone is not admission.
-
-Launch through direct SSH/systemd on each host, not a two-process local launch:
+reconcile both hosts and follow cleanup below. Do not resubmit, create a new
+owner or clear a reservation to bypass an ambiguous admission. Each producer
+must verify the **real local** `~/.local/state/local-llm-cluster/gpu.json`
+against its request before CUDA work.
 
 Use `/home/statsparrot/disagg-lab-releases/live-tp2-mini-v1` as
 `<DEDICATED_RELEASE>` on each Spark; its pinned fixtures are
@@ -156,31 +219,38 @@ units, prepared manifest/cases, endpoint/transport, and mini invocation. In orde
    ```
 
    `--ranks-stopped` records operator intent, not fabricated verification: each real
-   `release-workload` still checks ownership and refuses while GPU processes or GPU
-   containers remain. Both hosts are attempted even if one release fails. On failure
-   preserve the plan/remaining lease, stop only this job's processes, then retry.
+   `release-workload` checks ownership and refuses to release a held lease while
+   GPU processes or GPU containers remain. Both hosts are attempted even if one
+   release fails. Preserve the plan and remaining lease on failure. Reconcile
+   ownership before retrying cleanup only; never replay the experiment.
    An absent reservation is idempotent; a different owner is never released. Check
    both doctor reports for absence of this experiment's lease and GPU processes.
    Do not restore old `gpu.json`, unlink leases manually, or treat an unreachable
    peer as released. `spark-mini-tp2 status` intentionally fails after release.
-3. Restore DeepSeek from the exact production inputs/source saved before teardown.
-   Render to a fresh directory using `scripts/sparkctl render --deployment
-   "$PRODUCTION_DEPLOYMENT" --output "$RESTORE_RENDER"` (include the original
-   `--recipe-file` override if used). Compare rendered plan owner/digest and full
-   inputs to `$PRODUCTION_PLAN`; any mismatch blocks startup. Run `preflight
-   --saved-plan "$RESTORE_RENDER/plan.json"`, then `up --deployment
-   "$PRODUCTION_DEPLOYMENT" --output "$RESTORE_RUN"` with the same explicit recipe
-   override and appropriate timeout. **`up --saved-plan` is not supported.** See
-   [the cluster recovery contract](CLUSTER.md) and the station's private approved
-   exact-plan recovery record; do not choose a default model/recipe to get green.
-4. Check `scripts/sparkctl status --saved-plan "$RESTORE_RUN/plan.json"` and
-   `scripts/sparkctl probe --saved-plan "$RESTORE_RUN/plan.json"`. Require the saved
-   production owner/digest, healthy workers on both hosts, and a real completion.
-   Restore any speech jobs stopped for this window through their own memory guards.
-5. Restart the mini production worker only if it was running before the experiment
-   (existing installed agent: `launchctl kickstart gui/$(id -u)/local.llm-stack.qwen-mini`).
-   Check its real `/health` and `/status` at `http://127.0.0.1:8765`, then exercise
-   the unchanged guarded mini model and DeepSeek routes with explicit model selection.
-   Confirm aliases/settings/registries and prior service states are unchanged before
-   reopening clients and closing the window. Failed restoration is an incident, not
-   a successful experiment; preserve evidence and keep the operator engaged.
+3. **Normal queue jobs:** finish workload cleanup and return control to the
+   queue. Do not wait inside the job for the service restoration it triggers
+   on exit. **Delegated or owner-managed restoration:** the designated manager
+   restores DeepSeek using the saved inputs. Re-render to a fresh directory,
+   compare the full plan again, require `scripts/sparkctl preflight --saved-plan
+   "$PRODUCTION_PLAN"` to be launchable, then run `scripts/sparkctl up
+   --deployment "$PRODUCTION_DEPLOYMENT" --output "$RESTORE_RUN"` with the
+   original recipe override and bounded timeout. There is no `up --saved-plan`.
+   Never fall back to a different model or force a remembered RoCE GID.
+4. Require the original owner, digest, healthy workers and vision sidecar,
+   matching route hashes, and authenticated inference on both gateways
+   (4010 and 4110 on each host). For manual recovery, compare the restored
+   plan with the original and run `sparkctl status` and `sparkctl probe`
+   with `--saved-plan "$RESTORE_RUN/plan.json"`. Restore the original speech
+   states and wait for their listeners to be ready before guard acceptance.
+5. The queue verifies handback and restores the guard's original armed state,
+   including for delegated maintenance. For manual recovery only, if previously
+   armed, run `scripts/deepseek-boot-guard.py arm`, then `check` and `status`.
+   Verify healthy checks, matching current leases and no pending attempt.
+   Leave a previously disarmed guard disarmed. Never replay stale worker IDs.
+6. The Mini owner restores `local.llm-stack.qwen-mini` only if previously
+   running. In that case check `/health` and `/status` on `http://127.0.0.1:8765`.
+   Exercise the previously active Mini and DeepSeek routes through the
+   original clients. Keep the client fence until those checks pass and, for
+   queued work, the window reports `verified`. If recovery is blocked, retain
+   the journal, leases and evidence for the operator. A job result alone is
+   not proof of service restoration.
