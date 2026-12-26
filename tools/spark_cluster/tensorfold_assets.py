@@ -1,5 +1,6 @@
 """One-shot stdin helper run on the staging Spark, never a resident controller."""
 import base64
+from contextlib import ExitStack
 import fcntl
 import hashlib
 import json
@@ -11,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import types
 
 
 def run(*args, **kwargs):
@@ -83,6 +85,22 @@ def pack(root, rank, recipe, image):
     return packed
 
 
+def _check_space(free, needed, marker):
+    # Full rank packs need rebuild space. Compiled assets are a small, separate
+    # transfer; use the same disk reserve as pinned model downloads.
+    reserve = (10 if marker == 'ready.json' else 150) * 1024**3
+    if free < needed + reserve:
+        raise RuntimeError(f'insufficient peer storage headroom: free={free}, payload={needed}, reserve={reserve} bytes')
+
+
+def _peer_free(ssh, root):
+    return int(output(*ssh, 'df --output=avail -B1 ' + shlex.quote(str(root)) + ' | tail -1'))
+
+
+def _payload_bytes(directory):
+    return sum(p.stat().st_size for p in directory.rglob('*') if p.is_file())
+
+
 def distribute(directory, marker, ssh):
     # Copy data first; a partial transfer must never advertise readiness.
     path = str(directory)
@@ -93,10 +111,8 @@ def distribute(directory, marker, ssh):
         run(*ssh, f'cd {shlex.quote(path)} && nice -n 15 ionice -c 3 sha256sum --quiet -c -',
             input=(directory / 'SHA256SUMS').read_bytes())
         return
-    free = int(output(*ssh, 'df --output=avail -B1 /home | tail -1'))
-    needed = sum(p.stat().st_size for p in directory.rglob('*') if p.is_file())
-    if free < needed + 150 * 1024**3:
-        raise RuntimeError('insufficient peer storage headroom')
+    root = directory.parent.parent if marker == 'ready.json' else directory.parent
+    _check_space(_peer_free(ssh, root), _payload_bytes(directory), marker)
     run(*ssh, shlex.join(['mkdir', '-p', path]))
     dest = ssh[-1] + ':' + shlex.quote(path + '/')
     rsync = ['rsync', '-a', '--partial-dir=.rsync-partial', '--bwlimit=500M',
@@ -150,7 +166,16 @@ def generate(root, request, image):
     return assets
 
 
-def main(request):
+def _reserve(controller, lease, cleanup):
+    result = controller.main(dict(lease, action='reserve-workload'))
+    if result['existing']:
+        raise RuntimeError('AOT lease already exists; inspect the previous attempt first')
+    # Run only for our fresh claim, after the assets lock closes. The node
+    # checks the full identity, lock, live GPU clients and pending containers.
+    cleanup.callback(controller.main, dict(lease, action='release-workload'))
+
+
+def main(request, controller):
     os.umask(0o077)
     plan = request['plan']
     source, peer = plan['nodes']['e8f1'], plan['nodes']['66f1']
@@ -159,7 +184,7 @@ def main(request):
         raise RuntimeError('wrong staging or peer host')
     root = Path(source['cache']).parent / 'mia-1214'
     root.mkdir(mode=0o700, exist_ok=True)
-    with (root / 'assets.lock').open('a') as lock:
+    with ExitStack() as cleanup, (root / 'assets.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         rank_secret(root, ssh)
         if request['phase'] == 'identity':
@@ -184,6 +209,12 @@ def main(request):
                 packed = pack(root, rank, recipe, tf['engram_packer'])
                 if rank == int(plan['deployment']['coordinator'] != '66f1'):
                     distribute(packed, 'packed.json', ssh)
+        if request['phase'] == 'aot':
+            # Check the existing CPU assets before starting the costly compiler.
+            # Recheck actual bytes, including generated kernels, at transfer.
+            assets = root / 'assets' / plan['digest']
+            _check_space(_peer_free(ssh, root), _payload_bytes(assets), 'ready.json')
+            _reserve(controller, request['lease'], cleanup)
         assets = generate(root, request, image)
         if request['phase'] == 'aot':
             distribute(assets, 'ready.json', ssh)
@@ -191,4 +222,8 @@ def main(request):
 
 
 if __name__ == '__main__':
-    main(json.load(sys.stdin))
+    request = json.load(sys.stdin)
+    controller = types.ModuleType('spark_node')
+    if request['phase'] == 'aot':
+        exec(compile(request.pop('controller'), 'node.py', 'exec'), controller.__dict__)
+    main(request, controller)
